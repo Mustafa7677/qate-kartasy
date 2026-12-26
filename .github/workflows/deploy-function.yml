@@ -1,0 +1,24 @@
+name: Deploy Edge Function
+# Репозиторий баптауларына екі құпия қосылса ғана іске қосылады:
+# SUPABASE_ACCESS_TOKEN (supabase.com > Account > Access Tokens) және SUPABASE_PROJECT_REF.
+on:
+  push:
+    branches: [main]
+    paths: ['supabase/functions/**']
+  workflow_dispatch:
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Құпиялар бар ма
+        id: chk
+        run: if [ -n "$SUPABASE_ACCESS_TOKEN" ] && [ -n "$PROJECT_REF" ]; then echo "ok=1" >> "$GITHUB_OUTPUT"; else echo "Құпиялар жоқ, өткізіп жібердім"; fi
+      - uses: supabase/setup-cli@v1
+        if: steps.chk.outputs.ok == '1'
+        with: { version: latest }
+      - if: steps.chk.outputs.ok == '1'
+        run: supabase functions deploy check-solution --project-ref "$PROJECT_REF"
