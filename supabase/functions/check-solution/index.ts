@@ -8,6 +8,8 @@ import { SKILLS, ERROR_TYPES, SUBJECTS, sanitizeResult, weakestSkills, riskScore
 
 const MODEL = Deno.env.get("CLAUDE_MODEL") || "claude-opus-5-6";
 const DAILY_LIMIT = Number(Deno.env.get("DAILY_LIMIT") || 30);
+// AI дәлдігін өлшеу үшін шешімдердің бір бөлігі куратордың кезегіне түседі (сенімділігі төмендері әрқашан).
+const REVIEW_SAMPLE = Math.min(1, Math.max(0, Number(Deno.env.get("REVIEW_SAMPLE") ?? 0.1)));
 const MAX_IMAGE_BYTES = 4_500_000;
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -152,7 +154,8 @@ Deno.serve(async (req) => {
 
   const { data: row, error } = await admin.from("checks").insert({
     student_id: me.id, subject, task, answer_key: answerKey, ...result,
-    image_path: imagePath, model: msg.model, input_tokens: msg.usage?.input_tokens, output_tokens: msg.usage?.output_tokens,
+    image_path: imagePath, model: msg.model,
+    review_status: result.confidence === "төмен" || Math.random() < REVIEW_SAMPLE ? "needs_review" : "auto", input_tokens: msg.usage?.input_tokens, output_tokens: msg.usage?.output_tokens,
   }).select().single();
   if (error) { console.error("insert", error); return json({ error: "Нәтижені сақтай алмадым" }, 500); }
   return json(row);

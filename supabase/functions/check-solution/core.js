@@ -118,3 +118,54 @@ export function sanitizeResult(r) {
     confidence: ['жоғары', 'орташа', 'төмен'].includes(r?.confidence) ? r.confidence : 'төмен',
   };
 }
+
+/* ---------- Қате дәптері: аралықпен қайталау ---------- */
+export const REVIEW_STEPS = [1, 3, 7]; // күн; үш рет қатарынан шешсе — меңгерілді
+
+/** Қайталау нәтижесінен кейінгі қадам. step: 0..2, mastered — step 3. */
+export function nextReview(step, solved, now = Date.now()) {
+  const s = Number.isInteger(step) ? step : 0;
+  if (!solved) return { step: 0, due: new Date(now + REVIEW_STEPS[0] * DAY).toISOString(), mastered: false };
+  const ns = s + 1;
+  if (ns >= REVIEW_STEPS.length) return { step: ns, due: null, mastered: true };
+  return { step: ns, due: new Date(now + REVIEW_STEPS[ns] * DAY).toISOString(), mastered: false };
+}
+
+/** Бүгін қайталайтын қателер (мерзімі жеткен, әлі меңгерілмеген). */
+export function dueReviews(checks, now = Date.now()) {
+  return (checks || [])
+    .filter(c => Number.isInteger(c.first_error) && c.next_review_at && !c.mastered && new Date(c.next_review_at).getTime() <= now)
+    .sort((a, b) => new Date(a.next_review_at) - new Date(b.next_review_at));
+}
+
+/** Қате дәптерінің жиынтығы. */
+export function notebookStats(checks, now = Date.now()) {
+  const errs = (checks || []).filter(c => Number.isInteger(c.first_error));
+  return { total: errs.length, mastered: errs.filter(c => c.mastered).length, due: dueReviews(checks, now).length };
+}
+
+/* ---------- AI дәлдігі (куратор тексерген шешімдер бойынша) ---------- */
+export function aiAccuracy(checks) {
+  const reviewed = (checks || []).filter(c => c.review_status === 'confirmed' || c.review_status === 'corrected');
+  const ok = reviewed.filter(c => c.review_status === 'confirmed').length;
+  return { reviewed: reviewed.length, confirmed: ok, rate: reviewed.length ? ok / reviewed.length : null };
+}
+
+/** Куратор кезегі: тексеруді күтіп тұрған шешімдер, ескісі бірінші. */
+export function reviewQueue(checks) {
+  return (checks || []).filter(c => c.review_status === 'needs_review').sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+}
+
+/* ---------- Топтық талдау: бір тақырыпта қанша оқушы қиналады ---------- */
+export function groupInsights(checks, days = 14, now = Date.now()) {
+  const by = {};
+  for (const c of checks || []) {
+    if (!Number.isInteger(c.first_error) || !c.skill) continue;
+    if (now - new Date(c.created_at).getTime() > days * DAY) continue;
+    (by[c.skill] ||= { skill: c.skill, errors: 0, students: new Set() });
+    by[c.skill].errors++; by[c.skill].students.add(c.student_id);
+  }
+  return Object.values(by)
+    .map(x => ({ skill: x.skill, errors: x.errors, students: x.students.size }))
+    .sort((a, b) => b.students - a.students || b.errors - a.errors);
+}

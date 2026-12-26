@@ -53,3 +53,7 @@ pre.msg{white-space:pre-wrap;background:var(--bg);border:1px solid var(--line);b
 .foot{color:var(--mute);font-size:13px;padding:24px 16px 40px}
 .auth{max-width:440px;margin:24px auto}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+.rev{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 0;border-top:1px solid var(--line)}
+.rev>div:first-child{flex:1 1 280px}
+.rev p{margin:.3em 0}
+.fix{flex-basis:100%;background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:12px}

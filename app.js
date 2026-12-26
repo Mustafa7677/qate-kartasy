@@ -1,5 +1,5 @@
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from './config.js';
-import { SKILLS, SUBJECTS, ERROR_TYPES, skillMap, dailyPlan, riskScore, aggregate, parentMessage, weakestSkills } from './lib/core.js';
+import { SKILLS, SUBJECTS, ERROR_TYPES, skillMap, dailyPlan, riskScore, aggregate, parentMessage, weakestSkills, nextReview, dueReviews, notebookStats, aiAccuracy, reviewQueue, groupInsights } from './lib/core.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -55,12 +55,15 @@ async function makeReal() {
       if (!ids.length) return [];
       return must(await sb.from('profiles').select('id, display_name').in('id', ids));
     },
-    async allChecks() { return must(await sb.from('checks').select('skill, error_type, first_error, created_at').order('created_at', { ascending: false }).limit(5000)); },
+    async allChecks() { return must(await sb.from('checks').select('skill, error_type, first_error, created_at, review_status').order('created_at', { ascending: false }).limit(5000)); },
     async check(payload) {
       const r = await sb.functions.invoke('check-solution', { body: payload });
       if (r.error) { let m = r.error.message; try { m = (await r.error.context.json()).error || m; } catch {} throw new Error(m); }
       return r.data;
     },
+    async retry(checkId, solved) { must(await sb.rpc('record_retry', { check_id: checkId, solved })); },
+    async review(checkId, ok, fe, sk, et, note) { must(await sb.rpc('review_check', { check_id: checkId, ok, fe, sk, et, note })); },
+    async photoUrl(path) { if (!path) return null; const r = await sb.storage.from('solutions').createSignedUrl(path, 600); return r.data?.signedUrl || null; },
     async draft(studentId, question) {
       const r = await sb.functions.invoke('check-solution', { body: { mode: 'draft', student_id: studentId, question } });
       if (r.error) { let m = r.error.message; try { m = (await r.error.context.json()).error || m; } catch {} throw new Error(m); }
@@ -82,7 +85,13 @@ function makeDemo() {
       const weakPick = rnd() < .6;
       const skill = weakPick ? profile.weak[Math.floor(rnd() * profile.weak.length)] : SKILLS[Math.floor(rnd() * SKILLS.length)];
       const isErr = rnd() < (weakPick ? profile.err : profile.err / 2);
-      checks.push({ id: id++, student_id: s.id, subject: SUBJECTS[0], skill, first_error: isErr ? 1 : null, error_type: isErr ? (weakPick ? 'Шартты дұрыс оқымау' : ERROR_TYPES[Math.floor(rnd() * ERROR_TYPES.length)]) : null, steps: [], created_at: new Date(now - daysAgo * DAY - rnd() * DAY).toISOString() });
+      const created = now - daysAgo * DAY - rnd() * DAY;
+      const r = rnd(), step = Math.floor(rnd() * 3);
+      checks.push({ id: id++, student_id: s.id, subject: SUBJECTS[0], skill, first_error: isErr ? 1 : null, error_type: isErr ? (weakPick ? 'Шартты дұрыс оқымау' : ERROR_TYPES[Math.floor(rnd() * ERROR_TYPES.length)]) : null,
+        task: isErr ? `${skill}: үлгі есеп №${id}` : '', steps: ['Шартты жазу', 'Бірінші түрлендіру', 'Жауап'], explanation: isErr ? 'Үлгі түсіндірме: шарттағы бір мәлімет ескерілмеген.' : '', practice: isErr ? ['Ұқсас есеп 1', 'Ұқсас есеп 2'] : [],
+        confidence: r < .15 ? 'төмен' : 'жоғары', review_status: r < .2 ? 'needs_review' : r < .55 ? (rnd() < .86 ? 'confirmed' : 'corrected') : 'auto',
+        review_step: isErr ? step : 0, mastered: isErr && rnd() < .2, next_review_at: isErr ? new Date(created + [1, 3, 7][step] * DAY).toISOString() : null,
+        created_at: new Date(created).toISOString() });
     }
   });
   const users = {
@@ -109,9 +118,12 @@ function makeDemo() {
     async allChecks() { return checks; },
     async check(p) {
       await new Promise(r => setTimeout(r, 900));
-      const row = { id: id++, student_id: current.id, subject: p.subject, task: p.task, ...DEMO_RES, created_at: new Date().toISOString() };
+      const row = { id: id++, student_id: current.id, subject: p.subject, task: p.task, ...DEMO_RES, review_status: 'auto', review_step: 0, mastered: false, next_review_at: new Date(Date.now() + DAY).toISOString(), created_at: new Date().toISOString() };
       checks.push(row); return row;
     },
+    async retry(checkId, solved) { const c = checks.find(x => x.id === checkId); const n = nextReview(c.review_step, solved); c.review_step = n.step; c.next_review_at = n.due; c.mastered = n.mastered; },
+    async review(checkId, ok, fe, sk, et, note) { const c = checks.find(x => x.id === checkId); Object.assign(c, { review_status: ok ? 'confirmed' : 'corrected', corrected_first_error: ok ? null : fe, corrected_skill: ok ? null : sk, corrected_error_type: ok ? null : et, review_note: note }); },
+    async photoUrl() { return null; },
     async draft(studentId) {
       const s = students.find(x => x.id === studentId);
       const w = weakestSkills(checks.filter(c => c.student_id === studentId), 1)[0];
@@ -215,6 +227,7 @@ async function studentView() {
     </div>
     <div class="panel" id="result"><h2>Нәтиже</h2><p class="note">Тексеру нәтижесі осында шығады.</p></div>
   </div>
+  <div class="panel" id="nb"></div>
   <div class="panel"><h2>Менің қате картам</h2>
     <div class="scale"></div><div class="scalel"><span>Қате аз</span><span>Қате көп</span></div>
     <div class="map" id="map"></div>
@@ -230,6 +243,20 @@ async function studentView() {
     $('#plan').innerHTML = plan.length ? plan.map(p => `<li><b>${esc(p.skill)}</b>: ${p.minutes} минут, ${p.tasks} есеп.${p.video ? ' Алдымен қысқа бейне түсіндірме.' : ''}</li>`).join('') : '<li>Алғашқы шешіміңізді жіберіңіз, жоспар осында шығады.</li>';
     $('#hist').innerHTML = checks.slice(0, 8).map(c => `<li>${new Date(c.created_at).toLocaleDateString('kk-KZ')} · ${esc(c.skill || '—')} · ${Number.isInteger(c.first_error) ? '<span class="err">' + esc(c.error_type || 'қате') + '</span>' : '<span class="ok">дұрыс</span>'}</li>`).join('') || '<li class="note">Әлі жоқ</li>';
   };
+  const drawNotebook = () => {
+    const st = notebookStats(checks), due = dueReviews(checks);
+    $('#nb').innerHTML = `<h2>Қате дәптері: бүгін қайталау</h2>
+      <p class="note">Әр қате 1, 3 және 7 күннен кейін қайта шығарылады. Үш рет қатарынан шешсеңіз, меңгерілді деп саналады.</p>
+      <div class="kpis"><div class="kpi"><span>Бүгін қайталау</span><div class="big">${st.due}</div></div><div class="kpi"><span>Меңгерілген қате</span><div class="big" style="color:#4fc1c6">${st.mastered}</div></div><div class="kpi"><span>Барлық қате</span><div class="big">${st.total}</div></div></div>
+      ${due.slice(0, 5).map(c => `<div class="rev"><div><b>${esc(c.skill || 'Тақырып')}</b> · <span class="note">${esc(c.error_type || '')}</span>${c.task ? `<p>${esc(c.task)}</p>` : ''}${c.explanation ? `<p class="note">${esc(c.explanation)}</p>` : ''}${Array.isArray(c.practice) && c.practice[0] ? `<p>Жаттығу: ${esc(c.practice[0])}</p>` : ''}</div><div class="row"><button data-ok="${c.id}">Шештім</button><button class="ghost" data-no="${c.id}">Әлі қиын</button></div></div>`).join('') || '<p class="ok">Бүгін қайталайтын қате жоқ. Жарайсыз!</p>'}`;
+    $('#nb').querySelectorAll('[data-ok],[data-no]').forEach(b => b.addEventListener('click', async () => {
+      const idv = +(b.dataset.ok || b.dataset.no), solved = !!b.dataset.ok;
+      b.disabled = true;
+      try { await api.retry(idv, solved); const c = checks.find(x => x.id === idv); const n = nextReview(c.review_step, solved); Object.assign(c, { review_step: n.step, next_review_at: n.due, mastered: n.mastered }); drawNotebook(); }
+      catch (e) { b.disabled = false; alert(e.message); }
+    }));
+  };
+  drawNotebook();
   drawMine();
   $('#jb')?.addEventListener('click', async () => { try { const n = await api.joinCurator($('#jc').value); me = await api.profile(); $('#jm').className = 'ok'; $('#jm').textContent = 'Қосылдыңыз: ' + n; } catch (e) { $('#jm').className = 'err'; $('#jm').textContent = e.message; } });
   $('#photo').addEventListener('change', async e => {
@@ -244,7 +271,7 @@ async function studentView() {
     try {
       const row = await api.check({ subject: $('#subj').value, task: $('#task').value, answer_key: $('#key').value, typed_steps: typed, image_base64: photo?.base64 || '', media_type: photo?.mediaType || '' });
       $('#result').innerHTML = resultHtml(row); cm.textContent = '';
-      checks = [row, ...checks]; drawMine(row.skill);
+      checks = [row, ...checks]; drawMine(row.skill); drawNotebook();
     } catch (e) { cm.className = 'err'; cm.textContent = e.message; }
     finally { $('#check').disabled = false; }
   });
@@ -260,8 +287,48 @@ async function curatorView() {
   <div class="panel"><h3>Оқушыларыңызға арналған код</h3><p class="note">Оқушы тіркелген соң осы кодты енгізіп, сізге қосылады.</p><p class="code">${esc(me.join_code || '—')}</p></div>
   <h2>Бүгін кімге көмек керек</h2>
   <div class="kpis"><div class="kpi"><span>Хабарласу керек</span><div class="big" style="color:#e8452c">${hi}</div></div><div class="kpi"><span>Бақылауда</span><div class="big">${mid}</div></div><div class="kpi"><span>Барлық оқушы</span><div class="big">${rows.length}</div></div></div>
+  <div class="grid2">
+    <div class="panel bars" id="grp"></div>
+    <div class="panel" id="rq"></div>
+  </div>
+  <h2>Оқушылар</h2>
   <div class="panel" style="padding:0">${rows.length ? rows.map((x, i) => `<div class="stu"><div><b>${esc(x.display_name || 'Атсыз оқушы')}</b><div class="note">${x.weak.map(esc).join(', ') || 'әлсіз тақырып әлі жоқ'}</div></div><div class="risk" style="background:${col(x.r.score / 100)};color:${txt(x.r.score / 100)}">${x.r.score}</div><div class="why note">${x.r.reasons.map(esc).join(' · ') || 'бәрі қалыпты'}</div><div class="act"><button class="ghost" data-i="${i}">Ашу</button></div></div>`).join('') : '<p class="note" style="padding:16px">Әлі оқушы жоқ. Жоғарыдағы кодты оқушыларыңызға беріңіз.</p>'}</div>
   <div id="detail"></div>`;
+  const g = groupInsights(checks).slice(0, 6);
+  $('#grp').innerHTML = '<h3>Топ бойынша әлсіз тақырыптар (14 күн)</h3>' + (g.length ? g.map(x => `<div class="b"><span>${esc(x.skill)}</span><div class="t"><div class="f" style="width:${Math.round(x.students / Math.max(1, rows.length) * 100)}%;background:${col(x.students / Math.max(1, rows.length))}"></div></div><b>${x.students} оқ.</b></div>`).join('') + (g[0] && g[0].students >= 3 ? `<p class="note">«${esc(g[0].skill)}» тақырыбында ${g[0].students} оқушы қиналып жүр: жеке хабарласудың орнына бір топтық сабақ өткізген тиімді.</p>` : '') : '<p class="note">Дерек әлі жоқ.</p>');
+  const nameOf = idv => rows.find(r => r.id === idv)?.display_name || 'Оқушы';
+  const drawQueue = () => {
+    const q = reviewQueue(checks), acc = aiAccuracy(checks);
+    $('#rq').innerHTML = `<h3>Тексеру кезегі: AI нәтижесін растау</h3>
+      <p class="note">AI-дың сенімділігі төмен шешімдер мен кездейсоқ іріктелген 10% осында түседі. Сіздің шешіміңіз AI дәлдігін өлшейді${acc.rate !== null ? `: қазір ${Math.round(acc.rate * 100)}% (${acc.reviewed} шешім)` : ''}.</p>
+      ${q.slice(0, 4).map(c => `<div class="rev" data-c="${c.id}"><div><b>${esc(nameOf(c.student_id))}</b> · ${esc(c.skill || '—')} · ${Number.isInteger(c.first_error) ? 'AI: ' + (c.first_error + 1) + '-қадам, ' + esc(c.error_type || '') : 'AI: қате жоқ'} <span class="tag ${c.confidence === 'жоғары' ? 'g' : 'y'}">${esc(c.confidence || '')}</span>
+        ${Array.isArray(c.steps) && c.steps.length ? `<ol class="steps">${c.steps.map((s, i) => `<li class="${i === c.first_error ? 'bad' : ''}">${i + 1}. ${esc(s)}</li>`).join('')}</ol>` : ''}
+        ${c.image_path ? `<button class="ghost" data-ph="${c.id}">Фотоны ашу</button>` : ''}</div>
+        <div class="row"><button data-yes="${c.id}">AI дұрыс</button><button class="ghost" data-fix="${c.id}">Түзету</button></div><div class="fix" hidden></div></div>`).join('') || '<p class="ok">Кезек бос.</p>'}`;
+    $('#rq').querySelectorAll('[data-yes]').forEach(b => b.addEventListener('click', async () => {
+      b.disabled = true; try { await api.review(+b.dataset.yes, true); Object.assign(checks.find(c => c.id === +b.dataset.yes), { review_status: 'confirmed' }); drawQueue(); } catch (e) { b.disabled = false; alert(e.message); }
+    }));
+    $('#rq').querySelectorAll('[data-ph]').forEach(b => b.addEventListener('click', async () => {
+      const c = checks.find(x => x.id === +b.dataset.ph); const u = await api.photoUrl(c.image_path);
+      if (u) b.outerHTML = `<img alt="Оқушы шешімі" src="${esc(u)}" style="max-width:100%;border-radius:10px;margin-top:8px">`; else b.textContent = 'Фото ашылмады';
+    }));
+    $('#rq').querySelectorAll('[data-fix]').forEach(b => b.addEventListener('click', () => {
+      const idv = +b.dataset.fix, c = checks.find(x => x.id === idv), box = b.closest('.rev').querySelector('.fix');
+      const n = Array.isArray(c.steps) ? c.steps.length : 0;
+      box.hidden = false;
+      box.innerHTML = `<label>Бірінші қате қадам</label><select class="ffe"><option value="">Қате жоқ</option>${Array.from({ length: n }, (_, i) => `<option value="${i}" ${i === c.first_error ? 'selected' : ''}>${i + 1}-қадам</option>`).join('')}</select>
+        <label>Дағды</label><select class="fsk">${SKILLS.map(s => `<option ${s === c.skill ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select>
+        <label>Қате түрі</label><select class="fet"><option value="">—</option>${ERROR_TYPES.map(s => `<option ${s === c.error_type ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select>
+        <label>Ескертпе</label><input class="fnt" maxlength="500"><div class="row"><button class="fsave">Сақтау</button></div>`;
+      box.querySelector('.fsave').addEventListener('click', async ev => {
+        ev.target.disabled = true;
+        const fe = box.querySelector('.ffe').value === '' ? null : +box.querySelector('.ffe').value;
+        try { await api.review(idv, false, fe, box.querySelector('.fsk').value, box.querySelector('.fet').value || null, box.querySelector('.fnt').value); c.review_status = 'corrected'; drawQueue(); }
+        catch (e) { ev.target.disabled = false; alert(e.message); }
+      });
+    }));
+  };
+  drawQueue();
   app.querySelectorAll('[data-i]').forEach(b => b.addEventListener('click', () => {
     const x = rows[+b.dataset.i], d = $('#detail');
     d.innerHTML = `<div class="panel"><h2>${esc(x.display_name || 'Оқушы')}</h2>
@@ -293,10 +360,11 @@ async function parentView() {
 
 /* ---------- methodist ---------- */
 async function methodistView() {
-  const a = aggregate(await api.allChecks());
+  const all = await api.allChecks();
+  const a = aggregate(all), acc = aiAccuracy(all);
   const bars = list => list.slice(0, 10).map(x => `<div class="b"><span>${esc(x.name)}</span><div class="t"><div class="f" style="width:${Math.round(x.share / (list[0]?.share || 1) * 100)}%;background:${col(x.share * 3)}"></div></div><b>${Math.round(x.share * 100)}%</b></div>`).join('') || '<p class="note">Дерек әлі жоқ.</p>';
   app.innerHTML = `<h2>Қай тақырып ең көп балды жоғалтады</h2>
-  <div class="kpis"><div class="kpi"><span>Тексерілген шешім</span><div class="big">${a.total}</div></div><div class="kpi"><span>Қатесі бар</span><div class="big">${a.errors}</div></div></div>
+  <div class="kpis"><div class="kpi"><span>Тексерілген шешім</span><div class="big">${a.total}</div></div><div class="kpi"><span>Қатесі бар</span><div class="big">${a.errors}</div></div><div class="kpi"><span>AI дәлдігі (куратор растаған)</span><div class="big" style="color:#4fc1c6">${acc.rate === null ? '—' : Math.round(acc.rate * 100) + '%'}</div><span>${acc.reviewed} шешім тексерілді</span></div></div>
   <div class="panel bars"><h3>Қателердің дағды бойынша үлесі</h3>${bars(a.bySkill)}</div>
   <div class="panel bars"><h3>Қате түрлері</h3>${bars(a.byType)}</div>`;
 }
@@ -320,4 +388,5 @@ async function render() {
   const s = await api.session();
   if (s) { try { me = await api.profile(); } catch { me = null; } }
   render();
+  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 })();

@@ -65,3 +65,54 @@ test('sanitizeResult тізімнен тыс мәнді алып тастайд�
   assert.equal(ok.first_error, 1);
   assert.equal(ok.error_type, 'Жақша ашу');
 });
+
+import { nextReview, dueReviews, notebookStats, aiAccuracy, reviewQueue, groupInsights, REVIEW_STEPS } from '../lib/core.js';
+
+test('nextReview: шешсе келесі қадамға, шешпесе басына', () => {
+  const a = nextReview(0, true, NOW);
+  assert.equal(a.step, 1);
+  assert.equal(Date.parse(a.due) - NOW, REVIEW_STEPS[1] * 86400000);
+  const b = nextReview(2, true, NOW);
+  assert.equal(b.mastered, true);
+  assert.equal(b.due, null);
+  const c = nextReview(2, false, NOW);
+  assert.equal(c.step, 0);
+  assert.equal(c.mastered, false);
+});
+
+test('dueReviews тек мерзімі жеткен және меңгерілмеген қателерді алады', () => {
+  const list = [
+    { first_error: 1, next_review_at: d(1), mastered: false },
+    { first_error: 1, next_review_at: new Date(NOW + 86400000).toISOString(), mastered: false },
+    { first_error: 1, next_review_at: d(2), mastered: true },
+    { first_error: null, next_review_at: d(2) },
+  ];
+  assert.equal(dueReviews(list, NOW).length, 1);
+  assert.deepEqual(notebookStats(list, NOW), { total: 3, mastered: 1, due: 1 });
+});
+
+test('aiAccuracy мен reviewQueue', () => {
+  const list = [
+    { review_status: 'confirmed' }, { review_status: 'confirmed' }, { review_status: 'corrected' },
+    { review_status: 'needs_review', created_at: d(1) }, { review_status: 'needs_review', created_at: d(3) }, { review_status: 'auto' },
+  ];
+  const a = aiAccuracy(list);
+  assert.equal(a.reviewed, 3);
+  assert.equal(Math.round(a.rate * 100), 67);
+  assert.equal(aiAccuracy([]).rate, null);
+  const q = reviewQueue(list);
+  assert.equal(q.length, 2);
+  assert.equal(q[0].created_at, d(3));
+});
+
+test('groupInsights оқушы санымен реттейді', () => {
+  const list = [
+    { ...c(1, 'Пайыз'), student_id: 'a' }, { ...c(2, 'Пайыз'), student_id: 'b' },
+    { ...c(1, 'Модуль'), student_id: 'a' }, { ...c(1, 'Модуль'), student_id: 'a' }, { ...c(1, 'Модуль'), student_id: 'a' },
+    { ...c(30, 'Көлем'), student_id: 'c' },
+  ];
+  const g = groupInsights(list, 14, NOW);
+  assert.equal(g[0].skill, 'Пайыз');
+  assert.equal(g[0].students, 2);
+  assert.equal(g.find(x => x.skill === 'Көлем'), undefined);
+});
