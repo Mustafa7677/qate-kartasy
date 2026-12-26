@@ -132,3 +132,64 @@ create policy solutions_read on storage.objects for select using (
     or public.is_my_student(((storage.foldername(name))[1])::uuid)
   )
 );
+
+-- ===================== 2-нұсқа: қате дәптері және куратор тексеруі =====================
+alter table public.checks add column if not exists next_review_at timestamptz;
+alter table public.checks add column if not exists review_step int not null default 0;
+alter table public.checks add column if not exists mastered boolean not null default false;
+alter table public.checks add column if not exists review_status text not null default 'auto';
+alter table public.checks add column if not exists reviewed_by uuid references public.profiles(id) on delete set null;
+alter table public.checks add column if not exists reviewed_at timestamptz;
+alter table public.checks add column if not exists corrected_first_error int;
+alter table public.checks add column if not exists corrected_skill text;
+alter table public.checks add column if not exists corrected_error_type text;
+alter table public.checks add column if not exists review_note text;
+do $$ begin
+  alter table public.checks add constraint checks_review_status check (review_status in ('auto','needs_review','confirmed','corrected'));
+exception when duplicate_object then null; end $$;
+create index if not exists checks_due on public.checks(student_id, next_review_at) where mastered = false;
+create index if not exists checks_review on public.checks(review_status) where review_status = 'needs_review';
+
+-- Қатесі бар шешім ертеңге қайталауға қойылады
+create or replace function public.schedule_first_review() returns trigger language plpgsql as $$
+begin
+  if new.first_error is not null and new.next_review_at is null then
+    new.next_review_at := now() + interval '1 day';
+  end if;
+  return new;
+end $$;
+drop trigger if exists checks_schedule on public.checks;
+create trigger checks_schedule before insert on public.checks for each row execute function public.schedule_first_review();
+
+-- Оқушы қайталау нәтижесін жазады: 1 → 3 → 7 күн, үш рет шешсе меңгерілді
+create or replace function public.record_retry(check_id bigint, solved boolean) returns void
+language plpgsql security definer set search_path = public as $$
+declare st int; steps int[] := array[1,3,7];
+begin
+  select review_step into st from public.checks where id = check_id and student_id = auth.uid() and first_error is not null;
+  if not found then raise exception 'Табылмады'; end if;
+  if not solved then
+    update public.checks set review_step = 0, next_review_at = now() + interval '1 day' where id = check_id;
+  elsif st + 1 >= array_length(steps, 1) then
+    update public.checks set review_step = st + 1, mastered = true, next_review_at = null where id = check_id;
+  else
+    update public.checks set review_step = st + 1, next_review_at = now() + make_interval(days => steps[st + 2]) where id = check_id;
+  end if;
+end $$;
+
+-- Куратор AI нәтижесін растайды немесе түзетеді
+create or replace function public.review_check(check_id bigint, ok boolean, fe int default null, sk text default null, et text default null, note text default null) returns void
+language plpgsql security definer set search_path = public as $$
+declare sid uuid;
+begin
+  select student_id into sid from public.checks where id = check_id;
+  if sid is null or not public.is_my_student(sid) then raise exception 'Бұл сіздің оқушыңыз емес'; end if;
+  update public.checks set
+    review_status = case when ok then 'confirmed' else 'corrected' end,
+    reviewed_by = auth.uid(), reviewed_at = now(),
+    corrected_first_error = case when ok then null else fe end,
+    corrected_skill = case when ok then null else sk end,
+    corrected_error_type = case when ok then null else et end,
+    review_note = left(note, 500)
+  where id = check_id;
+end $$;
