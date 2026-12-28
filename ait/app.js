@@ -5,7 +5,7 @@ import {
   aiAgreement, reviewQueue, taskStats, classPage, stateFromServer, bankFlags, guessOf,
   isDiag, diagItems, diagRounds, diagNext, diagGrowth, weekReport, reportText,
   assignProgress, assignCounts, assignSession, assignClass, wrongTasks, ASSIGN_N,
-  MOCK, mockItems, mockResult, classGrowth, schoolView,
+  MOCK, mockItems, mockResult, classGrowth, schoolView, attention, attentionText, copyScore, COPY_FLAG,
 } from './lib/core.js';
 import { CONTENT } from './content/index.js';
 import { UI } from './i18n.js';
@@ -91,6 +91,7 @@ async function makeReal() {
       return r.data;
     },
     async klass(q, off, lim) { return must(await sb.rpc('ait_class', { q, off, lim })); },
+    async attention() { return must(await sb.rpc('ait_attention', { lim: 7 })); },
     async growth() { return must(await sb.rpc('ait_class_growth', { na: diagItems(CONTENT, 'A').length, nb: diagItems(CONTENT, 'B').length })) || {}; },
     async queue(lim) { return must(await sb.rpc('ait_queue', { lim })); },
     async reviewed() { return must(await sb.rpc('ait_reviewed', { lim: 500 })); },
@@ -231,6 +232,7 @@ function makeDemo() {
         if (d.opens.some(o => o.revision_of === revisionOf)) throw new Error(lang === 'ru' ? 'Этот ответ уже доработан' : 'Бұл жауап жақсартылып қойған');
       }
       const res = demoCheckOpen(task, text, lang);
+      res.copy = copyScore(text, task);
       const row = { id: 'me' + Date.now(), student_id: 'me', task_id: task.id, text, result: res, scores: Object.fromEntries(res.criteria.map(c => [c.id, c.score])),
         teacher_scores: null, confidence: res.confidence, review_status: 'needs_review', created_at: new Date().toISOString(), revision_of: revisionOf };
       d.opens.push(row); save(d); return row;
@@ -239,6 +241,11 @@ function makeDemo() {
       const mine = load();
       const students = [{ id: 'me', name: demoName('student'), attempts: mine.attempts, opens: mine.opens }, ...syn];
       return classPage(students, CONTENT, { q, off, lim });
+    },
+    async attention() {
+      const mine = load();
+      // Демода өзіңізді (демо оқушыны) тізімге қоспаймыз: сынып синтетикалық
+      return attention(syn, loadA(), CONTENT);
     },
     async growth() {
       const mine = load();
@@ -484,7 +491,8 @@ function openView(view, task, head, onResult, onNext) {
   const render = (row, prev) => {
     const res = row.result ? sanitizeOpenResult(row.result, task) : sanitizeOpenResult({ criteria: task.rubric.map(c => ({ id: c.id, score: row.scores?.[c.id] })) }, task);
     const before = prev ? Math.round(fractionOf(prev, task) * maxOf(task)) : null;
-    return `<div class="fb">${prev ? `<p><b>${t('revised')}:</b> ${before} → ${res.total} / ${res.max} (${res.total - before >= 0 ? '+' : ''}${res.total - before})</p>` : ''}<p class="big">${t('total')}: ${res.total} / ${res.max}</p>
+    const copied = (row.result?.copy ?? 0) >= COPY_FLAG ? `<p class="err">${t('copyWarn')}</p>` : '';
+    return `<div class="fb">${copied}${prev ? `<p><b>${t('revised')}:</b> ${before} → ${res.total} / ${res.max} (${res.total - before >= 0 ? '+' : ''}${res.total - before})</p>` : ''}<p class="big">${t('total')}: ${res.total} / ${res.max}</p>
         <div class="crit">${res.criteria.map(c => { const r = task.rubric.find(x => x.id === c.id); return `<div><div class="b"><span>${esc(L(r.name))}</span><b>${c.score}/${c.max}</b></div>${c.feedback ? `<p>${esc(c.feedback)}</p>` : ''}${c.evidence ? `<p class="note">«${esc(c.evidence)}»</p>` : ''}${c.score < c.max && task.anchors?.[c.id] ? `<details class="anc"><summary>${t('anchorShow')}</summary><p><span class="tag g">${c.max}</span> «${esc(L(task.anchors[c.id].full))}»</p><p><span class="tag y">${t('anchorPart')}</span> «${esc(L(task.anchors[c.id].part))}»</p></details>` : ''}</div>`; }).join('')}</div>
         ${res.summary ? `<p>${esc(res.summary)}</p>` : ''}${res.next_step ? `<p><b>${t('nextStep')}:</b> ${esc(res.next_step)}</p>` : ''}
         ${task.key ? prev || first ? `<p class="note">${esc(L(task.key))}</p>` : `<details class="rub" id="ky"><summary>${t('showKey')}</summary><p class="note">${esc(L(task.key))}</p></details>` : ''}
@@ -656,6 +664,8 @@ VIEWS.profile = async view => {
    ====================================================================== */
 const PAGE = 50;
 let kq = '', koff = 0;
+const attentionPanel = at => `<section class="panel" data-role="attention"><h2>${t('attnTitle')}</h2>${at.rows.length ? `<p class="note">${t('attnNote')}${at.total > at.rows.length ? ` · ${t('shownFirst')} ${at.rows.length} ${t('of')} ${at.total}` : ''}</p>
+  ${at.rows.map((r, i) => `<div class="hrow attn"><button class="link" data-sid="${esc(r.id)}">${esc(r.name)}</button><span>${r.reasons.map(x => `<span class="tag ${x.kind === 'idle' ? 'r' : x.kind === 'assign' ? 'y' : ''}">${x.kind === 'idle' ? (x.days == null ? t('attnNew') : `${x.days} ${t('attnDays')}`) : x.kind === 'assign' ? `${esc(x.title)} ${x.done}/${x.need}` : esc(L(SKILL[x.skill].name))}</span>`).join(' ')}</span><button class="ghost sm" data-msg="${i}">${t('attnCopy')}</button></div>`).join('')}` : `<p class="note">${t('attnEmpty')}</p>`}</section>`;
 let gCache = null;
 const growthCached = async () => {
   if (gCache && Date.now() - gCache.at < 60000) return gCache.g;
@@ -669,12 +679,13 @@ const growthPanel = g => {
   return `<section class="panel" data-role="growth"><h2>${t('growth')}</h2>${g.diag || g.mock ? part(t('growthDiag'), g.diag) + part(t('growthMock'), g.mock) + `<p class="note">${t('growthNote')}</p>` : `<p class="note">${t('growthEmpty')}</p>`}</section>`;
 };
 VIEWS.klass = async view => {
-  const [k, g] = await Promise.all([api.klass(kq, koff, PAGE), growthCached()]);
+  const [k, g, at] = await Promise.all([api.klass(kq, koff, PAGE), growthCached(), koff || kq ? null : api.attention().catch(e => (console.warn('attention', e), null))]);
   const mods = MODULES.filter(m => !m.draft);
   const now = Date.now();
   const idle = r => r.last ? Math.floor((now - r.last) / DAY) : null;
   view.innerHTML = `${!DEMO && me.join_code ? `<p class="note">${t('yourCode')}: <b>${esc(me.join_code)}</b></p>` : ''}
     <section class="panel"><h2>${t('weakest')}</h2>${k.weak.length ? `<div class="bars">${k.weak.map(w => `<div class="b"><span>${esc(L(SKILL[w.id].name))}</span><div class="t"><div class="f" style="width:${Math.round(100 * w.low / w.of)}%;background:var(--c4)"></div></div><b>${w.low}/${w.of}</b></div>`).join('')}</div><p class="note">${t('lowOf')}</p>` : `<p class="note">${t('empty')}</p>`}</section>
+    ${at ? attentionPanel(at) : ''}
     ${g ? growthPanel(g) : ''}
     <section class="panel scroll"><div class="row"><input id="ks" placeholder="${t('search')}" value="${esc(kq)}" style="max-width:320px"><span class="note">${t('shown')} ${k.total ? koff + 1 : 0}–${koff + k.rows.length} ${t('of')} ${k.total}</span></div>
       <table class="tbl mtx"><thead><tr><th>${t('student_')}</th>${mods.map(m => `<th>${esc(L(m.name))}</th>`).join('')}<th>${t('masteredN')}</th><th></th></tr></thead><tbody>
@@ -684,6 +695,10 @@ VIEWS.klass = async view => {
   let timer;
   $('#ks').oninput = e => { clearTimeout(timer); timer = setTimeout(() => { kq = e.target.value.trim(); koff = 0; VIEWS.klass(view).then(() => { const i = $('#ks'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }); }, 300); };
   view.querySelectorAll('[data-sid]').forEach(b => b.onclick = () => studentCard(view, b.dataset.sid));
+  view.querySelectorAll('[data-msg]').forEach(b => b.onclick = async () => {
+    const txt = attentionText(at.rows[+b.dataset.msg], lang);
+    try { await navigator.clipboard.writeText(txt); b.textContent = t('copied'); } catch { b.insertAdjacentHTML('afterend', `<p class="rtext">${esc(txt)}</p>`); b.remove(); }
+  });
   $('#kp').onclick = () => { koff = Math.max(0, koff - PAGE); VIEWS.klass(view); };
   $('#kn').onclick = () => { koff += PAGE; VIEWS.klass(view); };
 };
@@ -731,7 +746,7 @@ VIEWS.assign = async view => {
 VIEWS.queue = async view => {
   const q = await api.queue(30);
   if (!q.rows.length) { view.innerHTML = `<section class="panel"><p>${t('queueEmpty')}</p></section>`; return; }
-  view.innerHTML = `<p class="note">${t('inQueue')}: ${q.total}${q.total > q.rows.length ? ` · ${t('shownFirst')} ${q.rows.length}` : ''}</p>` + q.rows.map(o => { const tk = OPEN[o.task_id]; if (!tk) return ''; return `<section class="panel" data-id="${esc(o.id)}"><p class="kicker">${esc(o.name)} · ${new Date(o.created_at).toLocaleString(lang === 'ru' ? 'ru-RU' : 'kk-KZ')} ${o.confidence === 'low' ? '· low' : ''}</p>
+  view.innerHTML = `<p class="note">${t('inQueue')}: ${q.total}${q.total > q.rows.length ? ` · ${t('shownFirst')} ${q.rows.length}` : ''}</p>` + q.rows.map(o => { const tk = OPEN[o.task_id]; if (!tk) return ''; return `<section class="panel" data-id="${esc(o.id)}"><p class="kicker">${esc(o.name)} · ${new Date(o.created_at).toLocaleString(lang === 'ru' ? 'ru-RU' : 'kk-KZ')} ${o.confidence === 'low' ? '· low' : ''}${(o.copy ?? o.result?.copy ?? 0) >= COPY_FLAG ? ` <span class="tag r">${t('copyTag')} ${Math.round(100 * (o.copy ?? o.result.copy))}%</span>` : ''}</p>
     <h3>${esc(L(tk.prompt))}</h3>${o.revision_of ? `<p class="note"><span class="tag">${t('revisionTag')}</span> ${t('firstVersion')}: ${tk.rubric.reduce((a, c) => a + (o.prev_scores?.[c.id] ?? 0), 0)}/${maxOf(tk)}</p>${o.prev_text ? `<details class="rub"><summary>${t('firstVersion')}</summary><blockquote class="stim">${esc(o.prev_text)}</blockquote></details>` : ''}` : ''}<blockquote class="stim">${esc(o.text)}</blockquote>
     <table class="tbl"><thead><tr><th></th><th>${t('aiScore')}</th><th>${t('teacherScore')}</th></tr></thead><tbody>${tk.rubric.map(c => `<tr><td>${esc(L(c.name))}<br><small class="note">${esc(L(c.desc))}</small></td><td>${o.scores?.[c.id] ?? 0}/${c.max}</td><td><select data-c="${c.id}">${Array.from({ length: c.max + 1 }, (_, v) => `<option ${v === (o.scores?.[c.id] ?? 0) ? 'selected' : ''}>${v}</option>`).join('')}</select></td></tr>`).join('')}</tbody></table>
     <label>${t('note')}<input class="nt" maxlength="500"></label><div class="row"><button class="cf">${t('confirmBtn')}</button><button class="ghost fx">${t('saveFix')}</button></div></section>`; }).join('');

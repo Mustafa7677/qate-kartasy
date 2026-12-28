@@ -47,3 +47,4 @@ td.good,td.warn{font-weight:700}
 .grow .bars .f{background:var(--c2)}
 .bars .t .mk{position:absolute;top:0;bottom:0;width:3px;background:var(--c3)}
 .anc{margin:6px 0}.anc p{margin:4px 0}
+.hrow.attn{grid-template-columns:minmax(120px,1fr) 3fr auto;align-items:center}
