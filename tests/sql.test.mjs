@@ -183,6 +183,37 @@ test('SQL: ait_bank core.js taskStats-пен бірдей нәтиже бере�
   }
 });
 
+test('SQL: диагностика ait_me-де қайтады, күй core.js-пен бірдей; ait_student тек өз мұғаліміне', async () => {
+  const db = await makeDb();
+  const T = uid(1), T2 = uid(2), A = uid(100), B = uid(101);
+  await users(db, [[T, 'curator', 'T'], [T2, 'curator', 'T2'], [A, 'student', 'Аружан'], [B, 'student', 'Дамир']]);
+  await db.query('update profiles set curator_id = $1 where id in ($2, $3)', [T, A, B]);
+  const now = Date.now();
+  const rows = [
+    ...C.diagItems(CONTENT, 'A').map((t, i) => ({ t, ok: i % 2 === 0, at: now - 30 * DAY + i * 30000 })),
+    ...CONTENT.tasks.slice(0, 6).map((t, i) => ({ t, ok: i !== 2, at: now - 3 * DAY + i * 60000 })),
+    ...C.diagItems(CONTENT, 'B').map((t, i) => ({ t, ok: i % 4 !== 3, at: now - DAY + i * 30000 })),
+  ];
+  for (const r of rows) await as(db, A, 'insert into ait_attempts(student_id, task_id, skill, correct, guess, created_at) values ($1,$2,$3,$4,$5,$6)',
+    [A, r.t.id, r.t.skill, r.ok, Math.round(C.guessOf(r.t) * 10000) / 10000, new Date(r.at).toISOString()]);
+  const me = (await as(db, A, 'select ait_me() as m'))[0].m;
+  assert.equal(me.diag.length, 40);
+  assert.deepEqual(me.week, { n: 6, ok: 5 });                  // соңғы 7 күн: тек жаттығу, диагностика есепке кірмейді
+  const rounds = C.diagRounds(me.diag, CONTENT);
+  assert.equal(rounds.length, 2); assert.equal(rounds[0].score, 50); assert.equal(rounds[1].score, 75);
+  assert.equal(C.diagGrowth(rounds).delta, 25);
+  const core = C.replay(rows.map(r => ({ task_id: r.t.id, correct: r.ok, created_at: new Date(r.at).toISOString() })), [], CONTENT);
+  const st = C.stateFromServer(me);
+  for (const s of C.SKILLS) assert.ok(Math.abs(st.skills[s.id].p - core.skills[s.id].p) < 1e-4, s.id); // guess 4 таңбаға дейін дөңгелектенеді
+  // мұғалім карточкасы
+  const card = (await as(db, T, 'select ait_student($1) as s', [A]))[0].s;
+  assert.equal(card.name, 'Аружан'); assert.equal(card.diag.length, 40);
+  assert.deepEqual(card.skills, me.skills);
+  await assert.rejects(as(db, T2, 'select ait_student($1)', [A]));       // басқа мұғалім
+  await assert.rejects(as(db, B, 'select ait_student($1)', [A]));        // оқушы
+  await assert.rejects(as(db, A, 'select ait_state($1)', [B]));          // ішкі функция жабық
+});
+
 test('Жүктеме: 600 оқушы, 36 мыңнан астам жауап — мұғалім беті мен әдіскер статистикасы', async () => {
   const db = await makeDb();
   const N = 600, PER = 60, curator = uid(1), M = uid(3);

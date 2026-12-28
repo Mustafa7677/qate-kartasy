@@ -371,3 +371,56 @@ revoke all on function public.ait_queue(int) from public, anon;
 revoke all on function public.ait_reviewed(int) from public, anon;
 revoke all on function public.ait_bank(boolean) from public, anon;
 grant execute on function public.ait_me(), public.ait_class(text, int, int), public.ait_queue(int), public.ait_reviewed(int), public.ait_bank(boolean) to authenticated;
+
+-- =====================================================================
+-- 3-нұсқа: диагностика, апталық есеп, мұғалімге оқушы карточкасы
+-- Қайта іске қосуға қауіпсіз.
+-- =====================================================================
+
+-- Бір оқушының күйі (ішкі функция: клиент тікелей шақыра алмайды)
+create or replace function public.ait_state(sid uuid) returns jsonb language sql stable security definer set search_path = public as $$
+  select jsonb_build_object(
+    'skills', coalesce((select jsonb_object_agg(skill, jsonb_build_object('p', p, 'n', n, 'ok', ok, 'step', step,
+                 'last', floor(extract(epoch from last) * 1000), 'due', floor(extract(epoch from due) * 1000)))
+               from public.ait_skill where student_id = sid), '{}'::jsonb),
+    'seen', coalesce((select jsonb_object_agg(task_id, c) from (
+               select task_id, count(*) c from public.ait_attempts where student_id = sid group by task_id
+               union all
+               select task_id, count(*) from public.ait_open where student_id = sid group by task_id) x), '{}'::jsonb),
+    'days', coalesce((select jsonb_agg(d order by d) from (
+               select distinct to_char(created_at at time zone 'UTC', 'YYYY-MM-DD') d from (
+                 select created_at from public.ait_attempts where student_id = sid and created_at > now() - interval '120 days'
+                 union all
+                 select created_at from public.ait_open where student_id = sid and created_at > now() - interval '120 days') t) y), '[]'::jsonb),
+    'opens', coalesce((select jsonb_agg(to_jsonb(o) - 'text' order by o.created_at) from (
+               select * from public.ait_open where student_id = sid order by created_at desc limit 30) o), '[]'::jsonb),
+    -- диагностика жауаптары (dA.*, dB.*): соңғы 200
+    'diag', coalesce((select jsonb_agg(jsonb_build_object('task_id', task_id, 'skill', skill, 'correct', correct,
+                 'created_at', created_at) order by created_at) from (
+               select task_id, skill, correct, created_at from public.ait_attempts
+               where student_id = sid and task_id ~ '^d[AB]\.' order by created_at desc limit 200) d), '[]'::jsonb),
+    -- соңғы 7 күн: жаттығудағы жабық жауаптар саны мен дұрысы (диагностикасыз)
+    'week', (select jsonb_build_object('n', count(*), 'ok', count(*) filter (where correct))
+             from public.ait_attempts where student_id = sid and created_at > now() - interval '7 days' and task_id !~ '^d[AB]\.')
+  )
+$$;
+revoke all on function public.ait_state(uuid) from public, anon, authenticated;
+
+create or replace function public.ait_me() returns jsonb language sql stable security definer set search_path = public as $$
+  select public.ait_state(auth.uid())
+$$;
+
+-- Мұғалімге: өз оқушысының карточкасы
+create or replace function public.ait_student(sid uuid) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare nm text;
+begin
+  if public.my_role() <> 'curator' then raise exception 'Тек мұғалім'; end if;
+  select display_name into nm from public.profiles where id = sid and curator_id = auth.uid();
+  if not found then raise exception 'Оқушы табылмады'; end if;
+  return public.ait_state(sid) || jsonb_build_object('name', nm);
+end $$;
+
+revoke all on function public.ait_me() from public, anon;
+revoke all on function public.ait_student(uuid) from public, anon;
+grant execute on function public.ait_me(), public.ait_student(uuid) to authenticated;

@@ -176,7 +176,7 @@ export function streak(state, now = Date.now()) {
 // Тарихтан күйді қайта құру (нақты режимде дерекқордағы жазбалардан).
 export function replay(attempts = [], opens = [], content) {
   const state = initState();
-  const byId = Object.fromEntries(content.tasks.map(t => [t.id, t]));
+  const byId = Object.fromEntries([...content.tasks, ...(content.diag || [])].map(t => [t.id, t]));
   const openById = Object.fromEntries(content.open.map(o => [o.id, o]));
   const ev = [
     ...attempts.map(a => ({ t: +new Date(a.created_at), f: () => byId[a.task_id] && applyClosed(state, byId[a.task_id], !!a.correct, +new Date(a.created_at)) })),
@@ -358,6 +358,7 @@ export function stateFromServer(me = {}) {
   }
   st.seen = { ...(me.seen || {}) };
   st.days = [...(me.days || [])];
+  st.week = me.week ? { n: me.week.n | 0, ok: me.week.ok | 0 } : null;
   return st;
 }
 
@@ -372,4 +373,101 @@ export function classPage(students, content, { q = '', off = 0, lim = 50, now = 
     tot: r.profile.reduce((a, m) => a + m.score, 0),
   })).sort((a, b) => a.tot - b.tot || a.name.localeCompare(b.name));
   return { total: all.length, rows: all.slice(off, off + lim).map(({ tot, ...r }) => r), weak: cv.weak };
+}
+
+/* ---------------- Диагностика: кіріс және бақылау ---------------- */
+// Екі параллель нұсқа (A, B), әр дағдыға бір тапсырма. Жаттығуда шықпайды.
+export const DIAG_EVERY = 28;                              // бақылау диагностикасы 4 аптада бір
+const DIAG_GAP = 2 * DAY;                                  // 2 күннен ұзақ үзіліс = жаңа раунд
+export const isDiag = id => /^d[AB]\./.test(String(id));
+export const formOf = id => String(id)[1];
+export const diagItems = (content, form) => (content.diag || []).filter(t => formOf(t.id) === form)
+  .sort((a, b) => SKILLS.findIndex(s => s.id === a.skill) - SKILLS.findIndex(s => s.id === b.skill));
+
+// Диагностика жауаптарынан раундтар: әр раундта модуль бойынша дұрыс үлесі.
+export function diagRounds(rows = [], content) {
+  const size = { A: diagItems(content, 'A').length, B: diagItems(content, 'B').length };
+  const byId = Object.fromEntries((content.diag || []).map(t => [t.id, t]));
+  const xs = rows.filter(r => isDiag(r.task_id) && byId[r.task_id]).map(r => ({ ...r, t: +new Date(r.created_at) })).sort((a, b) => a.t - b.t);
+  const rounds = [];
+  for (const r of xs) {
+    const form = formOf(r.task_id);
+    let cur = rounds[rounds.length - 1];
+    if (!cur || cur.form !== form || r.t - cur.end > DIAG_GAP || cur.ids.has(r.task_id)) {
+      cur = { form, start: r.t, end: r.t, ids: new Set(), mods: {} };
+      rounds.push(cur);
+    }
+    cur.end = r.t; cur.ids.add(r.task_id);
+    const m = SKILL[byId[r.task_id].skill].module;
+    const x = cur.mods[m] ||= { ok: 0, n: 0 };
+    x.n++; if (r.correct) x.ok++;
+  }
+  return rounds.map(r => {
+    const n = r.ids.size, ok = Object.values(r.mods).reduce((a, m) => a + m.ok, 0);
+    return {
+      form: r.form, at: r.start, end: r.end, n, of: size[r.form], done: n >= size[r.form], answered: [...r.ids],
+      score: n ? Math.round(100 * ok / n) : 0,
+      modules: Object.fromEntries(Object.entries(r.mods).map(([m, v]) => [m, Math.round(100 * v.ok / v.n)])),
+    };
+  });
+}
+
+// Не ұсыну керек: кіріс диагностика, жалғастыру, бақылау немесе ештеңе.
+export function diagNext(rounds, now = Date.now()) {
+  const last = rounds[rounds.length - 1];
+  if (!last) return { kind: 'start', form: 'A' };
+  if (!last.done && now - last.end <= DIAG_GAP) return { kind: 'resume', form: last.form, skip: last.answered };
+  const done = rounds.filter(r => r.done);
+  const lastDone = done[done.length - 1];
+  if (!lastDone) return { kind: 'start', form: last.form === 'A' ? 'B' : 'A' };
+  if (now - lastDone.end >= DIAG_EVERY * DAY) return { kind: 'control', form: lastDone.form === 'A' ? 'B' : 'A' };
+  return null;
+}
+
+// Бірінші және соңғы аяқталған раунд арасындағы өсім.
+export function diagGrowth(rounds) {
+  const done = rounds.filter(r => r.done);
+  if (done.length < 2) return null;
+  const a = done[0], b = done[done.length - 1];
+  return {
+    from: a.at, to: b.at, before: a.score, after: b.score, delta: b.score - a.score,
+    modules: MODULES.filter(m => a.modules[m.id] != null && b.modules[m.id] != null)
+      .map(m => ({ id: m.id, before: a.modules[m.id], after: b.modules[m.id], delta: b.modules[m.id] - a.modules[m.id] })),
+  };
+}
+
+/* ---------------- Апталық есеп (оқушы, ата-ана, мұғалім) ---------------- */
+export function weekReport(state, { opens = [], rounds = [], now = Date.now(), content } = {}) {
+  const since = now - 7 * DAY;
+  const days = state.days.filter(d => +new Date(d + 'T00:00:00Z') >= since - DAY).length;
+  const week = state.week || { n: 0, ok: 0 };
+  const openMap = Object.fromEntries((content?.open || []).map(o => [o.id, o]));
+  const ow = opens.filter(o => +new Date(o.created_at) >= since && openMap[o.task_id]);
+  const openAvg = ow.length ? Math.round(100 * ow.reduce((a, o) => a + fractionOf(o, openMap[o.task_id]), 0) / ow.length) : null;
+  const focus = SKILLS.filter(s => !MODULES.find(m => m.id === s.module)?.draft && unlocked(state, s.id) && state.skills[s.id].p < 0.85)
+    .sort((a, b) => state.skills[a.id].p - state.skills[b.id].p || a.id.localeCompare(b.id)).slice(0, 3).map(s => s.id);
+  const strong = SKILLS.filter(s => state.skills[s.id].p >= 0.85).map(s => s.id);
+  return {
+    days, tasks: week.n, accuracy: week.n ? Math.round(100 * week.ok / week.n) : null,
+    opens: ow.length, openAvg, mastered: strong.length, of: SKILLS.length,
+    modules: profile(state), focus, due: dueSkills(state, now).length, growth: diagGrowth(rounds),
+  };
+}
+
+// Ата-анаға жіберуге болатын қысқа мәтін (оқушы не мұғалім өзі жібереді).
+export function reportText(rep, lang = 'kk', name = '') {
+  const N = o => tr(o, lang);
+  const ru = lang === 'ru';
+  const lines = [];
+  lines.push(ru ? `«Ойла», отчёт за неделю${name ? ': ' + name : ''}` : `«Ойла», апталық есеп${name ? ': ' + name : ''}`);
+  lines.push(ru ? `Занимался(-ась) ${rep.days} из 7 дней, решено задач: ${rep.tasks}${rep.accuracy != null ? `, верно ${rep.accuracy}%` : ''}.`
+    : `7 күннің ${rep.days} күні оқыды, шешілген тапсырма: ${rep.tasks}${rep.accuracy != null ? `, дұрысы ${rep.accuracy}%` : ''}.`);
+  if (rep.opens) lines.push(ru ? `Открытых ответов: ${rep.opens}, средний балл ${rep.openAvg}%.` : `Ашық жауап: ${rep.opens}, орташа балл ${rep.openAvg}%.`);
+  lines.push(ru ? `Освоено навыков: ${rep.mastered} из ${rep.of}.` : `Меңгерілген дағды: ${rep.of}-нің ${rep.mastered}.`);
+  lines.push((ru ? 'Модули: ' : 'Модульдер: ') + rep.modules.filter(m => !MODULES.find(x => x.id === m.id).draft)
+    .map(m => `${N(MODULES.find(x => x.id === m.id).name)} ${m.score}%`).join('; ') + '.');
+  if (rep.growth) lines.push(ru ? `Диагностика: ${rep.growth.before}% → ${rep.growth.after}% (${rep.growth.delta >= 0 ? '+' : ''}${rep.growth.delta}).`
+    : `Диагностика: ${rep.growth.before}% → ${rep.growth.after}% (${rep.growth.delta >= 0 ? '+' : ''}${rep.growth.delta}).`);
+  if (rep.focus.length) lines.push((ru ? 'На следующей неделе: ' : 'Келесі аптада: ') + rep.focus.map(id => N(SKILL[id].name)).join(', ') + '.');
+  return lines.join('\n');
 }
