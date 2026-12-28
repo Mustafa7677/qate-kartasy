@@ -44,4 +44,5 @@ td.good,td.warn{font-weight:700}
 /* Сыныптың өсімі: жолақ — соңғы нәтиже, сызық — алғашқы */
 .grow{margin-bottom:12px}
 .bars .t{position:relative}
-.bars .t .mk{position:absolute;top:-2px;bottom:-2px;width:2px;background:var(--c3)}
+.grow .bars .f{background:var(--c2)}
+.bars .t .mk{position:absolute;top:0;bottom:0;width:3px;background:var(--c3)}
