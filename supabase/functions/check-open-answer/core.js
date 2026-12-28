@@ -439,7 +439,9 @@ export function diagGrowth(rounds) {
 /* ---------------- Апталық есеп (оқушы, ата-ана, мұғалім) ---------------- */
 export function weekReport(state, { opens = [], rounds = [], now = Date.now(), content } = {}) {
   const since = now - 7 * DAY;
-  const days = state.days.filter(d => +new Date(d + 'T00:00:00Z') >= since - DAY).length;
+  // Соңғы 7 күнтізбелік күн: бүгін және алдыңғы 6 күн (бұрын 8 күн саналып, «8/7» шығатын)
+  const from = new Date(now - 6 * DAY).toISOString().slice(0, 10), to = new Date(now).toISOString().slice(0, 10);
+  const days = new Set(state.days.filter(d => d >= from && d <= to)).size;
   const week = state.week || { n: 0, ok: 0 };
   const openMap = Object.fromEntries((content?.open || []).map(o => [o.id, o]));
   const ow = opens.filter(o => o.revision_of == null && +new Date(o.created_at) >= since && openMap[o.task_id]);
