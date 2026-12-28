@@ -81,6 +81,8 @@ const SAMPLE = {
   'aw.open.1': 'Менің ойымша, үй тапсырмасын толық алып тастау керек емес, бірақ азайту керек. Себебі оқушылар шаршайды. Мысалы, біздің сыныпта күніне 3 сағат кетеді. Кейбіреулер үй тапсырмасы білімді бекітеді дейді. Алайда аз, бірақ мақсатты тапсырма да жеткілікті. Қорыта айтқанда, сапасы маңызды.',
 };
 
+const demoName = role => ({ student: { kk: 'Сіз (демо оқушы)', ru: 'Вы (демо-ученик)' }, curator: { kk: 'Демо мұғалім', ru: 'Демо-учитель' }, methodist: { kk: 'Демо әдіскер', ru: 'Демо-методист' } })[role]?.[lang] || '';
+
 function makeDemo() {
   const KEY = 'ait.demo.v1';
   const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || { attempts: [], opens: [] }; } catch { return { attempts: [], opens: [] }; } };
@@ -124,8 +126,8 @@ function makeDemo() {
     async signUp() { throw new Error('demo'); },
     async signIn({ role }) { current = users[role]; },
     async signOut() { current = null; },
-    async profile() { return current; },
-    async joinCurator() { return users.curator.display_name; },
+    async profile() { return current && { ...current, display_name: demoName(current.role) }; },
+    async joinCurator() { return demoName('curator'); },
     async myHistory() { return load(); },
     async saveAttempt(me, task, answer, correct) { const d = load(); d.attempts.push({ task_id: task.id, correct, created_at: new Date().toISOString() }); save(d); },
     async checkOpen(task, text) {
@@ -138,7 +140,7 @@ function makeDemo() {
     },
     async klass() {
       const mine = load();
-      const meRow = { id: 'me', name: users.student.display_name, attempts: mine.attempts, opens: mine.opens.map(o => ({ ...o, name: users.student.display_name })) };
+      const meRow = { id: 'me', name: demoName('student'), attempts: mine.attempts, opens: mine.opens.map(o => ({ ...o, name: demoName('student') })) };
       const students = [meRow, ...syn];
       return { students, opens: students.flatMap(s => s.opens.map(o => ({ ...o, name: o.name || s.name }))).sort((a, b) => b.created_at.localeCompare(a.created_at)) };
     },
@@ -382,7 +384,7 @@ VIEWS.klass = async view => {
   view.innerHTML = `${!DEMO && me.join_code ? `<p class="note">${t('yourCode')}: <b>${esc(me.join_code)}</b></p>` : ''}
     <section class="panel"><h2>${t('weakest')}</h2>${cv.weak.length ? `<div class="bars">${cv.weak.map(w => `<div class="b"><span>${esc(L(SKILL[w.id].name))}</span><div class="t"><div class="f" style="width:${Math.round(100 * w.low / w.of)}%;background:var(--c4)"></div></div><b>${w.low}/${w.of}</b></div>`).join('')}</div><p class="note">${t('lowOf')}</p>` : `<p class="note">${t('empty')}</p>`}</section>
     <section class="panel scroll"><table class="tbl mtx"><thead><tr><th>${t('student_')}</th>${mods.map(m => `<th>${esc(L(m.name))}</th>`).join('')}<th>${t('masteredN')}</th><th></th></tr></thead><tbody>
-      ${cv.rows.sort((a, b) => a.profile.reduce((x, y) => x + y.score, 0) - b.profile.reduce((x, y) => x + y.score, 0)).map(r => `<tr><td>${esc(r.name)}</td>${mods.map(m => { const v = r.profile.find(x => x.id === m.id).score; return `<td class="cell" style="background:${colOf(v / 100)}">${v}</td>`; }).join('')}<td>${r.mastered}</td><td class="note">${r.idle == null ? '—' : r.idle >= 3 ? `${r.idle} ${t('idle')}` : ''}</td></tr>`).join('')}
+      ${cv.rows.sort((a, b) => a.profile.reduce((x, y) => x + y.score, 0) - b.profile.reduce((x, y) => x + y.score, 0)).map(r => `<tr><td>${esc(r.name)}</td>${mods.map(m => { const v = r.profile.find(x => x.id === m.id).score; return `<td class="mcell" style="background:${colOf(v / 100)}">${v}</td>`; }).join('')}<td>${r.mastered}</td><td class="note">${r.idle == null ? '—' : r.idle >= 3 ? `${r.idle} ${t('idle')}` : ''}</td></tr>`).join('')}
     </tbody></table></section>`;
 };
 
