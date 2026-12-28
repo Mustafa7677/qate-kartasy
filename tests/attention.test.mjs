@@ -42,3 +42,22 @@ test('көшіру: үлгіні не шартты қайталаған жауа
   assert.ok(C.copyScore(own, o) < 0.2, String(C.copyScore(own, o)));
   assert.equal(C.copyScore('коротко', o), 0);
 });
+
+test('Excel: бөлгіш, тырнақша, жаңа жол, формулаға ұқсас мәтін және BOM', () => {
+  const csv = C.toCSV([['Аты', 'Балл'], ['Әли; К.', 80], ['=SUM(A1)', -5], ['"x"\nжаңа', null]]);
+  assert.ok(csv.startsWith('\uFEFF'));
+  const lines = csv.slice(1).split('\r\n');
+  assert.equal(lines[0], 'Аты;Балл');
+  assert.equal(lines[1], '"Әли; К.";80');
+  assert.equal(lines[2], "'=SUM(A1);-5");
+  assert.equal(lines[3], '"""x""\nжаңа";');
+});
+
+test('жеке тапсырма: тек сол оқушының тізімінде және прогресінде', () => {
+  const tk = CONTENT.tasks.find(t => t.skill === 'ct.claim');
+  const A = { id: 'p1', title: 'Жеке', skills: ['qd.corr'], due: '2027-02-02', created_at: new Date(NOW - DAY).toISOString(), student_id: 'b' };
+  const sa = { id: 'a', name: 'A', attempts: [at(tk, NOW - DAY, true)] }, sb = { id: 'b', name: 'B', attempts: [at(tk, NOW - DAY, true)] };
+  const r = C.attention([sa, sb], [A], CONTENT, { now: NOW });
+  assert.deepEqual(r.rows.map(x => x.name), ['B']);
+  assert.deepEqual(C.assignClass([sa, sb], A, CONTENT).rows.map(x => x.id), ['b']);
+});
