@@ -1,5 +1,5 @@
 // Қате картасы: офлайн қабық. Деректер мен AI сұраныстары кэштелмейді.
-const CACHE = 'qk-v11';
+const CACHE = 'qk-v12';
 const SHELL = ['./', 'index.html', 'app.js', 'style.css', 'config.js', 'lib/core.js', 'icon.svg', 'manifest.webmanifest',
   'ait/', 'ait/index.html', 'ait/app.js', 'ait/style.css', 'ait/i18n.js', 'ait/lib/core.js',
   'ait/content/index.js', 'ait/content/lessons.js', 'ait/content/tasks.js', 'ait/content/open.js', 'ait/content/tasks2.js', 'ait/content/diag.js'];

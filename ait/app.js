@@ -302,6 +302,7 @@ const TABS = {
 };
 let tab = null;
 
+const WEEK_GOAL = 5; // аптасына 5 күн: AIT-ке дейін тұрақты жаттығу
 async function route() {
   header();
   if (!me) return renderAuth();
@@ -320,8 +321,10 @@ async function route() {
 function renderAuth() {
   if (DEMO) {
     app.innerHTML = `<section class="panel hero"><h1>${t('title')}</h1><p>${t('tagline')}</p><h3>${t('pickRole')}</h3>
-      <div class="row">${['student', 'curator', 'methodist', 'parent'].map(r => `<button data-role="${r}">${t(r)}</button>`).join('')}</div></section>`;
+      <div class="row">${['student', 'curator', 'methodist', 'parent'].map(r => `<button data-role="${r}">${t(r)}</button>`).join('')}</div>
+      <div class="row"><button class="ghost" id="tourGo">${t('tourStart')}</button><span class="note">${t('tourNote')}</span></div></section>`;
     app.querySelectorAll('[data-role]').forEach(b => b.onclick = async () => { await api.signIn({ role: b.dataset.role }); me = await api.profile(); hist = null; route(); });
+    $('#tourGo').onclick = () => tourGo(0);
     return;
   }
   app.innerHTML = `<section class="panel hero"><h1>${t('title')}</h1><p>${t('tagline')}</p>
@@ -383,13 +386,15 @@ VIEWS.today = async view => {
   const wrong = hist.wrong.filter(id => TASK[id]);
   const mist = wrong.length ? `<section class="panel"><p class="kicker">${t('mistakes')} · ${wrong.length}</p><p>${t('mistakesText')}</p><button class="ghost" id="mk">${t('start')}</button></section>` : '';
   const mockCard = `<section class="panel"><p class="kicker">${t('mockTitle')}</p><p>${t('mockText')}</p><button class="ghost" id="mt">${t('start')}</button></section>`;
+  const wk = weekReport(state, { now: Date.now(), content: CONTENT });
   view.innerHTML = diagBanner() + cards + mist + `<div class="grid2">
     <section class="panel"><p class="kicker">${t('today20')}</p>
       <h2>${esc(L(SKILL[ses.target].name))}</h2>
       <p class="note">${esc(L(MODULES.find(m => m.id === ses.module).name))} · ${Math.round(ses.minutes)} ${t('minutes')}</p>
       <ol class="plan">${ses.items.map(it => `<li><b>${it.kind === 'lesson' ? t('lesson') : it.kind === 'open' ? t('open') : t('task')}</b> ${it.kind === 'lesson' ? esc(L(SKILL[it.skill].name)) : it.kind === 'task' ? esc(L(SKILL[TASK[it.id].skill].name)) + (it.review ? ` · ${t('review')}` : '') : esc(L(OPEN[it.id].prompt)).slice(0, 90) + '…'}</li>`).join('')}</ol>
       <button id="go">${t('start')}</button></section>
-    <section class="panel"><div class="stats"><div><b>${streak(state)}</b><span>${t('streak')}</span></div><div><b>${mastered(state)}/${SKILLS.length}</b><span>${t('masteredN')}</span></div></div>
+    <section class="panel" data-role="progress"><div class="stats"><div><b>${streak(state)}</b><span>${t('streak')}</span></div><div><b>${wk.days}/${WEEK_GOAL}</b><span>${t('weekGoal')}</span></div><div><b>${mastered(state)}/${SKILLS.length}</b><span>${t('masteredN')}</span></div></div>
+      <div class="t goal"><div class="f" style="width:${Math.min(100, Math.round(100 * wk.days / WEEK_GOAL))}%"></div></div><p class="note">${wk.days >= WEEK_GOAL ? t('weekGoalDone') : t('weekGoalLeft').replace('{n}', WEEK_GOAL - wk.days)}</p>
       <div class="bars">${prof.map(m => bar(esc(L(MODULES.find(x => x.id === m.id).name)), m.score)).join('')}</div></section></div>` + mockCard;
   $('#go').onclick = () => runSession(ses.items);
   $('#mt').onclick = () => runMock();
@@ -821,3 +826,43 @@ VIEWS.bank = async (view, refresh = false) => {
   window.addEventListener('online', () => { if (me?.role === 'student') api.flush(me).catch(() => {}); });
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('../sw.js', { scope: '../' }).catch(() => {});
 })();
+
+/* ======================================================================
+   Демо экскурсия: қазылар алқасына 3 минутта рөлдер бойынша
+   ====================================================================== */
+const TOUR = [
+  { role: 'student', tab: 'today', sel: '.diagb', t: { kk: 'Оқушы кіріс диагностикадан бастайды: әр дағдыға бір тапсырма, 20 тапсырма. Нәтижесінен күнделікті жоспар құрылады.', ru: 'Ученик начинает с входной диагностики: по одной задаче на навык, всего 20. По её результату строится ежедневный план.' } },
+  { role: 'student', tab: 'today', sel: '#go', t: { kk: 'Күн сайын 20 минут: керек болса сабақ, ең әлсіз дағды бойынша тапсырмалар, қайталау және бір ашық жауап.', ru: 'Каждый день 20 минут: при необходимости урок, задачи по самому слабому навыку, повтор и один открытый ответ.' } },
+  { role: 'student', tab: 'today', sel: '[data-role=progress]', t: { kk: 'Күндер сериясы, апталық мақсат (5 күн) және модульдер бойынша профиль.', ru: 'Серия дней подряд, цель недели (5 дней) и профиль по модулям.' } },
+  { role: 'student', tab: 'today', sel: '#mt', t: { kk: 'Сынақ тест: 4 модульден 24 тапсырма, 30 минут, көмексіз. Соңында модуль бойынша нәтиже мен қателерді талдау.', ru: 'Пробный тест: 24 задачи из 4 модулей, 30 минут, без подсказок. В конце результат по модулям и разбор ошибок.' } },
+  { role: 'student', tab: 'book', sel: 'details.skill', t: { kk: 'Оқулық: әр дағдыға қысқа сабақ, мысал және жиі кездесетін қате.', ru: 'Учебник: по каждому навыку короткий урок, пример и типичная ошибка.' } },
+  { role: 'student', tab: 'profile', sel: '.rtext', t: { kk: 'Апталық есеп және ата-анаға арналған код. Ата-ана баласының есебін өзі көреді.', ru: 'Недельный отчёт и код для родителей. Родитель сам видит отчёт своего ребёнка.' } },
+  { role: 'curator', tab: 'klass', sel: '[data-role=attention]', t: { kk: 'Мұғалім таңертең кімге жазу керегін көреді: себебі мен дайын хабарлама.', ru: 'Учитель утром видит, кому написать сегодня: причина и готовое сообщение.' } },
+  { role: 'curator', tab: 'klass', sel: '[data-role=growth]', t: { kk: 'Сыныптың өсімі: кіріс пен бақылау диагностикасы және сынақ тесттер, модуль бойынша.', ru: 'Рост класса: входная и контрольная диагностика и пробные тесты, по модулям.' } },
+  { role: 'curator', tab: 'queue', sel: 'section[data-id]', t: { kk: 'Ашық жауапты AI критерийлер бойынша тексереді. Сенімсіз, үлгіге ұқсас және іріктеме жауаптар мұғалімге түседі.', ru: 'Открытые ответы ИИ проверяет по критериям. Сомнительные, похожие на образец и выборочные попадают к учителю.' } },
+  { role: 'curator', tab: 'accuracy', sel: '.stats', t: { kk: 'AI дәлдігі: мұғаліммен сәйкестік және каппа. Осылай AI бағасына қаншалықты сенуге болатынын өлшейміз.', ru: 'Точность ИИ: совпадение с учителем и каппа. Так мы измеряем, насколько можно доверять оценке ИИ.' } },
+  { role: 'methodist', tab: 'school', sel: '[data-role=school]', t: { kk: 'Әдіскер бүкіл мектепті көреді: әр мұғалімнің сыныбы, белсенділік, өсім.', ru: 'Методист видит всю школу: класс каждого учителя, активность, рост.' } },
+  { role: 'methodist', tab: 'bank', sel: '.tbl', t: { kk: 'Тапсырма банкінің сапасы: тым оңай, тым қиын және кілті күдікті тапсырмалар белгіленеді.', ru: 'Качество банка задач: отмечаются слишком лёгкие, слишком трудные и задачи с подозрительным ключом.' } },
+  { role: 'parent', tab: 'child', sel: '.panel', t: { kk: 'Ата-ана тек өз баласының карточкасын көреді: апталық есеп, диагностика, сынақ тест.', ru: 'Родитель видит только карточку своего ребёнка: недельный отчёт, диагностика, пробные тесты.' } },
+];
+async function tourGo(i) {
+  document.querySelector('.tourbar')?.remove();
+  document.querySelectorAll('.tour-hl').forEach(e => e.classList.remove('tour-hl'));
+  if (i < 0 || i >= TOUR.length) return;
+  const st = TOUR[i];
+  if (!me || me.role !== st.role) { await api.signIn({ role: st.role }); me = await api.profile(); hist = null; }
+  tab = st.tab;
+  await route();
+  const el = document.querySelector(st.sel);
+  const box = el ? (el.closest('.panel') || el) : null;
+  if (box) { box.classList.add('tour-hl'); box.scrollIntoView?.({ behavior: 'smooth', block: 'center' }); }
+  const bar = document.createElement('div');
+  bar.className = 'tourbar';
+  bar.innerHTML = `<p class="kicker">${t('tour')} · ${i + 1} / ${TOUR.length} · ${esc(t(st.role))}</p><p>${esc(L(st.t))}</p>
+    <div class="row"><button class="ghost sm" id="tbPrev" ${i ? '' : 'disabled'}>${t('tourPrev')}</button>${i < TOUR.length - 1 ? `<button class="sm" id="tbNext">${t('tourNext')}</button>` : `<button class="sm" id="tbEnd">${t('tourEnd')}</button>`}<button class="ghost sm" id="tbClose">${t('tourClose')}</button></div>`;
+  document.body.appendChild(bar);
+  $('#tbPrev').onclick = () => tourGo(i - 1);
+  $('#tbNext')?.addEventListener('click', () => tourGo(i + 1));
+  $('#tbEnd')?.addEventListener('click', () => tourGo(-1));
+  $('#tbClose').onclick = () => tourGo(-1);
+}
