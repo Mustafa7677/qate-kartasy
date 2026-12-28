@@ -471,3 +471,53 @@ export function reportText(rep, lang = 'kk', name = '') {
   if (rep.focus.length) lines.push((ru ? 'На следующей неделе: ' : 'Келесі аптада: ') + rep.focus.map(id => N(SKILL[id].name)).join(', ') + '.');
   return lines.join('\n');
 }
+
+/* ---------------- Мұғалімнің тапсырмасы ---------------- */
+// Тапсырма орындалды: әр дағдыға кемінде ASSIGN_N жаттығу жауабы (тапсырма берілгеннен кейін).
+export const ASSIGN_N = 3;
+export function assignProgress(a, counts = {}) {
+  const per = a.skills.map(s => ({ skill: s, n: Math.min(ASSIGN_N, counts[s] | 0), need: ASSIGN_N }));
+  const got = per.reduce((x, p) => x + p.n, 0), all = per.length * ASSIGN_N;
+  return { per, done: got >= all, pct: all ? Math.round(100 * got / all) : 0 };
+}
+// Тапсырма берілгеннен кейінгі жауаптарды санау (демо және тест үшін; серверде ait_assign_counts).
+export function assignCounts(attempts, a, content) {
+  const t0 = +new Date(a.created_at);
+  const skillOf = Object.fromEntries([...content.tasks, ...(content.diag || [])].map(t => [t.id, t.skill]));
+  const c = Object.fromEntries(a.skills.map(s => [s, 0]));
+  for (const x of attempts) {
+    if (isDiag(x.task_id) || +new Date(x.created_at) < t0) continue;
+    const s = x.skill || skillOf[x.task_id];
+    if (s in c) c[s]++;
+  }
+  return c;
+}
+// Тапсырманы орындау сессиясы: әр аяқталмаған дағдыға жетпей тұрған тапсырмалар (керек болса, алдымен сабақ).
+export function assignSession(state, content, a, counts = {}) {
+  const items = [];
+  for (const p of assignProgress(a, counts).per) {
+    const left = p.need - p.n;
+    if (left <= 0) continue;
+    const st = state.skills[p.skill];
+    if (st && !st.read && st.p < 0.4) items.push({ kind: 'lesson', skill: p.skill });
+    for (const t of pickTasks(state, content.tasks, p.skill, left)) items.push({ kind: 'task', id: t.id });
+  }
+  return items;
+}
+export function assignClass(students, a, content) {
+  const rows = students.map(s => ({ id: s.id, name: s.name, counts: assignCounts(s.attempts, a, content) }))
+    .sort((x, y) => x.name.localeCompare(y.name));
+  return { total: rows.length, rows };
+}
+
+/* ---------------- Қателермен жұмыс ---------------- */
+// Соңғы жауабы қате жаттығу тапсырмалары, жаңасы бірінші (серверде ait_state2.wrong).
+export function wrongTasks(attempts = [], lim = 30) {
+  const last = new Map();
+  for (const a of attempts) {
+    if (isDiag(a.task_id)) continue;
+    const t = +new Date(a.created_at), cur = last.get(a.task_id);
+    if (!cur || t >= cur.t) last.set(a.task_id, { t, ok: !!a.correct });
+  }
+  return [...last.entries()].filter(([, v]) => !v.ok).sort((x, y) => y[1].t - x[1].t).slice(0, lim).map(([id]) => id);
+}
