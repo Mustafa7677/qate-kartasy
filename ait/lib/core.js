@@ -1,0 +1,342 @@
+// Ойла: AIT-тренажёр. Таза логика (браузерде, Node тесттерінде және Edge Function-да бірдей).
+// Бұл файлдың көшірмесі supabase/functions/check-open-answer/core.js: CI екеуінің бірдей екенін тексереді.
+
+export const LANGS = ['kk', 'ru'];
+export const tr = (o, lang) => (o && typeof o === 'object' && !Array.isArray(o)) ? (o[lang] ?? o.kk ?? o.ru ?? '') : (o ?? '');
+
+// AIT модульдері: Ұлттық тестілеу орталығы мен ETS жариялаған жоба құрылымы бойынша (Informburo, 15.10.2026).
+export const MODULES = [
+  { id: 'ct', name: { kk: 'Сыни ойлау', ru: 'Критическое мышление' } },
+  { id: 'aw', name: { kk: 'Академиялық жазу', ru: 'Академическое письмо' } },
+  { id: 'rc', name: { kk: 'Зерттеу және коммуникация', ru: 'Исследование и коммуникация' } },
+  { id: 'qd', name: { kk: 'Сандық, цифрлық және AI сауаттылығы', ru: 'Количественная, цифровая и ИИ-грамотность' } },
+  { id: 'cr', name: { kk: 'Шығармашылық және дизайн ойлау', ru: 'Креативное и дизайн-мышление' }, draft: true },
+];
+
+export const SKILLS = [
+  { id: 'ct.claim', module: 'ct', pre: [], name: { kk: 'Тезис пен дәлелді ажырату', ru: 'Отличать тезис от аргумента' } },
+  { id: 'ct.assume', module: 'ct', pre: ['ct.claim'], name: { kk: 'Жасырын болжамды табу', ru: 'Находить скрытое допущение' } },
+  { id: 'ct.fallacy', module: 'ct', pre: ['ct.claim'], name: { kk: 'Логикалық қатені тану', ru: 'Распознавать логическую ошибку' } },
+  { id: 'ct.evidence', module: 'ct', pre: ['ct.claim'], name: { kk: 'Дәлелдің күшін бағалау', ru: 'Оценивать силу доказательства' } },
+  { id: 'ct.infer', module: 'ct', pre: ['ct.claim'], name: { kk: 'Мәтіннен қорытынды шығару', ru: 'Делать вывод из текста' } },
+  { id: 'aw.thesis', module: 'aw', pre: [], name: { kk: 'Тезис құру', ru: 'Формулировать тезис' } },
+  { id: 'aw.para', module: 'aw', pre: ['aw.thesis'], name: { kk: 'Абзац құрылымы', ru: 'Строить абзац' } },
+  { id: 'aw.counter', module: 'aw', pre: ['aw.para'], name: { kk: 'Қарсы пікірмен жұмыс', ru: 'Работать с контраргументом' } },
+  { id: 'aw.link', module: 'aw', pre: [], name: { kk: 'Байланыстырғыш сөздер', ru: 'Связки и логика текста' } },
+  { id: 'aw.cite', module: 'aw', pre: [], name: { kk: 'Дереккөзді дұрыс келтіру', ru: 'Корректно ссылаться на источник' } },
+  { id: 'rc.question', module: 'rc', pre: [], name: { kk: 'Зерттеу сұрағын құру', ru: 'Формулировать исследовательский вопрос' } },
+  { id: 'rc.source', module: 'rc', pre: [], name: { kk: 'Дереккөз сенімділігі', ru: 'Надёжность источника' } },
+  { id: 'rc.design', module: 'rc', pre: ['rc.question'], name: { kk: 'Тәжірибе дизайны', ru: 'Дизайн эксперимента' } },
+  { id: 'rc.summary', module: 'rc', pre: ['rc.question'], name: { kk: 'Нәтижені нақты жеткізу', ru: 'Точно сообщать результат' } },
+  { id: 'qd.chart', module: 'qd', pre: [], name: { kk: 'Кесте мен диаграмма оқу', ru: 'Чтение таблиц и диаграмм' } },
+  { id: 'qd.percent', module: 'qd', pre: [], name: { kk: 'Пайыз және өзгеріс', ru: 'Проценты и изменения' } },
+  { id: 'qd.stats', module: 'qd', pre: ['qd.percent'], name: { kk: 'Орташа, медиана, шығарынды', ru: 'Среднее, медиана, выбросы' } },
+  { id: 'qd.corr', module: 'qd', pre: ['qd.chart'], name: { kk: 'Корреляция және себеп', ru: 'Корреляция и причина' } },
+  { id: 'qd.ai', module: 'qd', pre: [], name: { kk: 'AI жауабын тексеру', ru: 'Проверка ответа ИИ' } },
+  { id: 'qd.safe', module: 'qd', pre: [], name: { kk: 'Цифрлық қауіпсіздік', ru: 'Цифровая безопасность' } },
+  { id: 'cr.ideas', module: 'cr', pre: [], name: { kk: 'Көп идея ұсыну', ru: 'Генерировать идеи' } },
+  { id: 'cr.constraint', module: 'cr', pre: ['cr.ideas'], name: { kk: 'Шектеуде шешім табу', ru: 'Решение в ограничениях' } },
+  { id: 'cr.user', module: 'cr', pre: [], name: { kk: 'Пайдаланушыны түсіну', ru: 'Понять пользователя' } },
+];
+export const SKILL = Object.fromEntries(SKILLS.map(s => [s.id, s]));
+
+/* ---------------- Тексеру: жабық тапсырмалар ---------------- */
+export function scoreClosed(task, answer) {
+  if (answer === null || answer === undefined || answer === '') return false;
+  switch (task.type) {
+    case 'single': return Number(answer) === task.ans;
+    case 'multi': {
+      const a = [...new Set((answer || []).map(Number))].sort((x, y) => x - y);
+      const k = [...task.ans].sort((x, y) => x - y);
+      return a.length === k.length && a.every((v, i) => v === k[i]);
+    }
+    case 'order': return Array.isArray(answer) && answer.length === task.ans.length && answer.every((v, i) => Number(v) === task.ans[i]);
+    case 'number': {
+      const v = Number(String(answer).replace(/\s/g, '').replace(',', '.'));
+      return Number.isFinite(v) && Math.abs(v - task.ans) <= (task.tol ?? 0);
+    }
+    default: return false;
+  }
+}
+
+/* ---------------- Меңгеру моделі: Bayesian Knowledge Tracing ---------------- */
+export const BKT = { p0: 0.2, learn: 0.15, slip: 0.1 };
+export const guessOf = task => task.type === 'single' ? 1 / Math.max(2, task.opts?.kk?.length || 4)
+  : task.type === 'multi' ? 0.08 : task.type === 'order' ? 0.05 : 0.02;
+
+export function bkt(p, correct, guess = 0.25, { learn = BKT.learn, slip = BKT.slip } = {}) {
+  const post = correct
+    ? p * (1 - slip) / (p * (1 - slip) + (1 - p) * guess)
+    : p * slip / (p * slip + (1 - p) * (1 - guess));
+  return Math.min(0.999, Math.max(0.001, post + (1 - post) * learn));
+}
+
+export const REVIEW_DAYS = [1, 3, 7, 14];
+const DAY = 86400000;
+
+export function emptySkill() { return { p: BKT.p0, n: 0, ok: 0, last: 0, step: 0, due: 0, read: false }; }
+export function initState() { return { skills: Object.fromEntries(SKILLS.map(s => [s.id, emptySkill()])), seen: {}, days: [] }; }
+
+function touchDay(state, now) {
+  const d = new Date(now).toISOString().slice(0, 10);
+  if (!state.days.includes(d)) state.days.push(d);
+}
+
+export function applyClosed(state, task, correct, now = Date.now()) {
+  const s = state.skills[task.skill] ||= emptySkill();
+  s.p = bkt(s.p, correct, guessOf(task));
+  s.n++; if (correct) s.ok++;
+  s.last = now;
+  s.step = correct ? Math.min(REVIEW_DAYS.length - 1, s.step + (s.n > 1 ? 1 : 0)) : 0;
+  s.due = now + REVIEW_DAYS[s.step] * DAY;
+  state.seen[task.id] = (state.seen[task.id] || 0) + 1;
+  touchDay(state, now);
+  return s.p;
+}
+
+// Ашық жауап бірнеше дағдыға дәлел болады: үлесі 60%-дан жоғары болса «дұрыс» саналады.
+export function applyOpen(state, task, fraction, now = Date.now()) {
+  for (const id of task.skills) {
+    const s = state.skills[id] ||= emptySkill();
+    s.p = bkt(s.p, fraction >= 0.6, 0.05);
+    s.n++; if (fraction >= 0.6) s.ok++;
+    s.last = now;
+    s.due = now + REVIEW_DAYS[fraction >= 0.6 ? Math.min(s.step + 1, REVIEW_DAYS.length - 1) : 0] * DAY;
+  }
+  state.seen[task.id] = (state.seen[task.id] || 0) + 1;
+  touchDay(state, now);
+}
+
+export function markRead(state, skill) { (state.skills[skill] ||= emptySkill()).read = true; }
+
+export const unlocked = (state, id) => SKILL[id].pre.every(p => (state.skills[p]?.p ?? 0) >= 0.4 || (state.skills[p]?.n ?? 0) >= 3);
+export const dueSkills = (state, now = Date.now()) =>
+  SKILLS.filter(s => { const x = state.skills[s.id]; return x && x.n > 0 && x.due <= now; }).map(s => s.id);
+
+export function targetSkill(state, now = Date.now()) {
+  const cand = SKILLS.filter(s => unlocked(state, s.id) && (state.skills[s.id]?.p ?? 0) < 0.85);
+  if (!cand.length) return dueSkills(state, now)[0] || SKILLS[0].id;
+  // Басталып, әлі 50%-ға жетпеген дағды бірінші: оқушы қиын дағдыны тастап кетпейді.
+  // Қалғанда ең әлсіз дағды; тең болса, ұзақ қаралмағаны.
+  const by = (a, b) => (state.skills[a.id].p - state.skills[b.id].p) || (state.skills[a.id].last - state.skills[b.id].last);
+  const stuck = cand.filter(s => state.skills[s.id].n > 0 && state.skills[s.id].p < 0.5).sort(by);
+  return (stuck[0] || cand.sort(by)[0]).id;
+}
+
+export const MIN = { lesson: 4, task: 1.5 };
+
+function pickTasks(state, tasks, skill, k) {
+  return tasks.filter(t => t.skill === skill)
+    .sort((a, b) => (state.seen[a.id] || 0) - (state.seen[b.id] || 0) || a.id.localeCompare(b.id))
+    .slice(0, k);
+}
+
+// Күнделікті сессия: сабақ (керек болса) → мақсатты дағды тапсырмалары → қайталау → бір ашық тапсырма.
+export function buildSession(state, content, { now = Date.now(), minutes = 20 } = {}) {
+  const T = targetSkill(state, now);
+  const mod = SKILL[T].module;
+  const items = [];
+  let used = 0;
+  const st = state.skills[T];
+  if (!st.read || st.p < 0.4) { items.push({ kind: 'lesson', skill: T }); used += MIN.lesson; }
+  const main = pickTasks(state, content.tasks, T, 3);
+  // Сол модульдегі келесі әлсіз дағдыдан тағы бір тапсырма.
+  const sib = SKILLS.filter(s => s.module === mod && s.id !== T && unlocked(state, s.id))
+    .sort((a, b) => state.skills[a.id].p - state.skills[b.id].p)[0];
+  const extra = sib ? pickTasks(state, content.tasks, sib.id, 1) : [];
+  const due = dueSkills(state, now).filter(id => id !== T && id !== sib?.id).slice(0, 2);
+  const review = due.flatMap(id => pickTasks(state, content.tasks, id, 1));
+  const open = content.open
+    .filter(o => o.module === mod)
+    .sort((a, b) => (b.skills.includes(T) - a.skills.includes(T)) || (state.seen[a.id] || 0) - (state.seen[b.id] || 0))[0];
+  for (const t of [...main, ...extra]) { items.push({ kind: 'task', id: t.id }); used += MIN.task; }
+  const openMin = open?.minutes ?? 0;
+  for (const t of review) { if (used + MIN.task + openMin <= minutes) { items.push({ kind: 'task', id: t.id, review: true }); used += MIN.task; } }
+  if (open && used + openMin <= minutes) { items.push({ kind: 'open', id: open.id }); used += openMin; }
+  return { target: T, module: mod, items, minutes: used };
+}
+
+export const moduleScore = (state, m) => {
+  const xs = SKILLS.filter(s => s.module === m).map(s => state.skills[s.id]?.p ?? BKT.p0);
+  return Math.round(100 * xs.reduce((a, b) => a + b, 0) / xs.length);
+};
+export const profile = state => MODULES.map(m => ({ id: m.id, score: moduleScore(state, m.id) }));
+export const mastered = state => SKILLS.filter(s => (state.skills[s.id]?.p ?? 0) >= 0.85).length;
+
+export function streak(state, now = Date.now()) {
+  const set = new Set(state.days);
+  let n = 0;
+  for (let d = new Date(now); ; d = new Date(d - DAY)) {
+    const key = d.toISOString().slice(0, 10);
+    if (set.has(key)) n++; else if (n || key !== new Date(now).toISOString().slice(0, 10)) break;
+  }
+  return n;
+}
+
+// Тарихтан күйді қайта құру (нақты режимде дерекқордағы жазбалардан).
+export function replay(attempts = [], opens = [], content) {
+  const state = initState();
+  const byId = Object.fromEntries(content.tasks.map(t => [t.id, t]));
+  const openById = Object.fromEntries(content.open.map(o => [o.id, o]));
+  const ev = [
+    ...attempts.map(a => ({ t: +new Date(a.created_at), f: () => byId[a.task_id] && applyClosed(state, byId[a.task_id], !!a.correct, +new Date(a.created_at)) })),
+    ...opens.map(o => ({ t: +new Date(o.created_at), f: () => openById[o.task_id] && applyOpen(state, openById[o.task_id], fractionOf(o, openById[o.task_id]), +new Date(o.created_at)) })),
+  ].sort((a, b) => a.t - b.t);
+  ev.forEach(e => e.f());
+  return state;
+}
+
+/* ---------------- Ашық жауап ---------------- */
+export const maxOf = task => task.rubric.reduce((a, c) => a + c.max, 0);
+
+// Мұғалім түзеткен балл AI баласынан басым.
+export function fractionOf(row, task) {
+  const sc = row.teacher_scores || row.scores || {};
+  const total = task.rubric.reduce((a, c) => a + Math.min(c.max, Math.max(0, Number(sc[c.id]) || 0)), 0);
+  return total / maxOf(task);
+}
+
+export function sanitizeOpenResult(raw, task) {
+  const byId = Object.fromEntries((raw?.criteria || []).map(c => [c.id, c]));
+  const criteria = task.rubric.map(c => {
+    const r = byId[c.id] || {};
+    const score = Math.min(c.max, Math.max(0, Math.round(Number(r.score) || 0)));
+    return { id: c.id, score, max: c.max, evidence: String(r.evidence || '').slice(0, 300), feedback: String(r.feedback || '').slice(0, 500) };
+  });
+  const conf = ['high', 'medium', 'low'].includes(raw?.confidence) ? raw.confidence : 'low';
+  return {
+    criteria,
+    total: criteria.reduce((a, c) => a + c.score, 0),
+    max: maxOf(task),
+    summary: String(raw?.summary || '').slice(0, 600),
+    next_step: String(raw?.next_step || '').slice(0, 300),
+    confidence: conf,
+  };
+}
+
+export const words = s => (String(s || '').trim().match(/[\p{L}\p{N}][\p{L}\p{N}'’-]*/gu) || []).length;
+
+// Демо режимдегі ережеге негізделген тексеру. Нақты режимде мұны Claude рубрика бойынша жасайды.
+const MARK = {
+  thesis: /(менің ойымша|менің пікірімше|меніңше|деп ойлаймын|деп санаймын|по-моему|я считаю|я думаю|на мой взгляд|моя позиция|керек|қажет|нужно|следует|должн)/iu,
+  because: /(себебі|өйткені|сондықтан|себеп|потому что|так как|поэтому|причина|из-за)/iu,
+  example: /(мысалы|мысал ретінде|атап айтқанда|например|к примеру|в частности|\d)/iu,
+  counter: /(алайда|бірақ|дегенмен|керісінше|кейбіреулер|однако|но |хотя|с другой стороны|некоторые считают|возражение)/iu,
+  conclude: /(қорыта айтқанда|қорытындылай|сонымен|осылайша|демек|таким образом|итак|в итоге|в заключение|следовательно)/iu,
+  source: /(дереккөз|сайт|зерттеу|ресми|статистика|источник|исследован|официальн|проверить|тексеру|тексер)/iu,
+  caution: /(себеп емес|дәлелдемейді|міндетті түрде емес|мүмкін|байланыс|не означает|не доказывает|возможно|корреляц|связь|необязательно)/iu,
+  question: /(\?|қалай|неге|қандай|бар ма|как |почему|какой|ли )/iu,
+  limit: /(шектеу|кемшілік|тек |іріктеме аз|ограничен|недостат|выборк|только )/iu,
+  number: /\d/u,
+};
+const LEVEL = { kk: ['Әлі жоқ', 'Ішінара бар', 'Жақсы'], ru: ['Пока нет', 'Частично', 'Хорошо'] };
+
+export function demoCheckOpen(task, text, lang = 'kk') {
+  const n = words(text);
+  const [lo, hi] = task.words;
+  const criteria = task.rubric.map(c => {
+    const hits = (c.signals || []).filter(k => MARK[k]?.test(text)).length;
+    let score = Math.min(c.max, Math.round((hits / Math.max(1, (c.signals || []).length)) * c.max));
+    if (n < lo * 0.6) score = Math.min(score, Math.floor(c.max / 2));
+    const lvl = LEVEL[lang][Math.min(2, Math.round(2 * score / c.max))];
+    return { id: c.id, score, evidence: '', feedback: `${lvl}. ${tr(c.hint, lang)}` };
+  });
+  const lenNote = n < lo
+    ? (lang === 'kk' ? `Мәтін қысқа: ${n} сөз, кемінде ${lo} керек.` : `Текст короткий: ${n} слов, нужно не меньше ${lo}.`)
+    : n > hi ? (lang === 'kk' ? `Мәтін ұзын: ${n} сөз, ${hi}-ден аспағаны жөн.` : `Текст длинный: ${n} слов, лучше не больше ${hi}.`)
+      : (lang === 'kk' ? `Көлемі дұрыс: ${n} сөз.` : `Объём подходит: ${n} слов.`);
+  return sanitizeOpenResult({
+    criteria,
+    summary: lenNote,
+    next_step: tr(task.next, lang),
+    confidence: 'low',
+  }, task);
+}
+
+/* ---------------- Мұғалім: AI дәлдігі ---------------- */
+// Quadratic weighted kappa: екі бағалаушының келісімі (1 = толық, 0 = кездейсоқ деңгейде).
+export function qwk(a, b, maxScore) {
+  const n = a.length; if (!n) return null;
+  const K = maxScore + 1;
+  const O = Array.from({ length: K }, () => Array(K).fill(0));
+  const ha = Array(K).fill(0), hb = Array(K).fill(0);
+  for (let i = 0; i < n; i++) { O[a[i]][b[i]]++; ha[a[i]]++; hb[b[i]]++; }
+  let num = 0, den = 0;
+  for (let i = 0; i < K; i++) for (let j = 0; j < K; j++) {
+    const w = K === 1 ? 0 : ((i - j) ** 2) / ((K - 1) ** 2);
+    num += w * O[i][j];
+    den += w * ha[i] * hb[j] / n;
+  }
+  return den === 0 ? 1 : 1 - num / den;
+}
+
+export function aiAgreement(rows, content) {
+  const openById = Object.fromEntries(content.open.map(o => [o.id, o]));
+  const done = rows.filter(r => r.review_status === 'confirmed' || r.review_status === 'corrected');
+  let same = 0, tot = 0; const pairsA = [], pairsB = []; let maxS = 0;
+  for (const r of done) {
+    const t = openById[r.task_id]; if (!t) continue;
+    for (const c of t.rubric) {
+      const ai = Number(r.scores?.[c.id]) || 0;
+      const te = r.review_status === 'confirmed' ? ai : Number(r.teacher_scores?.[c.id] ?? ai) || 0;
+      // Әр критерийді 0..2 шкаласына келтіреміз, сонда kappa бір кестеде есептеледі.
+      const na = Math.round(2 * ai / c.max), nb = Math.round(2 * te / c.max);
+      pairsA.push(na); pairsB.push(nb); maxS = 2;
+      tot++; if (ai === te) same++;
+    }
+  }
+  return { reviewed: done.length, criteria: tot, exact: tot ? Math.round(100 * same / tot) : null, kappa: tot ? Math.round(100 * qwk(pairsA, pairsB, maxS)) / 100 : null };
+}
+
+export function reviewQueue(rows) {
+  return rows.filter(r => r.review_status === 'needs_review')
+    .sort((a, b) => (a.confidence === 'low' ? 0 : 1) - (b.confidence === 'low' ? 0 : 1) || new Date(a.created_at) - new Date(b.created_at));
+}
+
+/* ---------------- Әдіскер: тапсырма банкінің сапасы ---------------- */
+// p = дұрыс жауап үлесі; disc = тапсырманы дұрыс орындау мен оқушының басқа тапсырмалардағы дәлдігі арасындағы корреляция.
+export function taskStats(attempts, { minN = 20 } = {}) {
+  const byStu = {};
+  for (const a of attempts) { (byStu[a.student_id] ||= []).push(a); }
+  const acc = {};
+  for (const [sid, xs] of Object.entries(byStu)) acc[sid] = { ok: xs.filter(x => x.correct).length, n: xs.length };
+  const byTask = {};
+  for (const a of attempts) (byTask[a.task_id] ||= []).push(a);
+  return Object.entries(byTask).map(([id, xs]) => {
+    const n = xs.length, p = xs.filter(x => x.correct).length / n;
+    const pts = xs.map(x => {
+      const s = acc[x.student_id];
+      const rest = s.n > 1 ? (s.ok - (x.correct ? 1 : 0)) / (s.n - 1) : 0.5;
+      return [x.correct ? 1 : 0, rest];
+    });
+    const disc = pearson(pts.map(v => v[0]), pts.map(v => v[1]));
+    const flags = [];
+    if (n >= minN && p > 0.95) flags.push('easy');
+    if (n >= minN && p < 0.2) flags.push('hard');
+    if (n >= minN && disc !== null && disc < -0.15) flags.push('key'); // теріс ажырату: кілт қате болуы мүмкін
+    return { id, n, p: Math.round(100 * p), disc: disc === null ? null : Math.round(100 * disc) / 100, flags };
+  }).sort((a, b) => b.flags.length - a.flags.length || a.p - b.p);
+}
+
+function pearson(x, y) {
+  const n = x.length; if (n < 3) return null;
+  const mx = x.reduce((a, b) => a + b, 0) / n, my = y.reduce((a, b) => a + b, 0) / n;
+  let sxy = 0, sxx = 0, syy = 0;
+  for (let i = 0; i < n; i++) { sxy += (x[i] - mx) * (y[i] - my); sxx += (x[i] - mx) ** 2; syy += (y[i] - my) ** 2; }
+  return sxx && syy ? sxy / Math.sqrt(sxx * syy) : null;
+}
+
+// Сынып: әр оқушының модуль бойынша профилі және сыныптағы ең әлсіз дағдылар.
+export function classView(students, content, now = Date.now()) {
+  const rows = students.map(s => {
+    const st = replay(s.attempts, s.opens, content);
+    const last = Math.max(0, ...s.attempts.map(a => +new Date(a.created_at)), ...s.opens.map(o => +new Date(o.created_at)));
+    return { id: s.id, name: s.name, profile: profile(st), mastered: mastered(st), idle: last ? Math.floor((now - last) / DAY) : null, state: st };
+  });
+  const weak = SKILLS.map(sk => {
+    const xs = rows.map(r => r.state.skills[sk.id]).filter(x => x.n > 0);
+    const low = xs.filter(x => x.p < 0.5).length;
+    return { id: sk.id, low, of: xs.length };
+  }).filter(w => w.of).sort((a, b) => b.low - a.low).slice(0, 5);
+  return { rows, weak };
+}

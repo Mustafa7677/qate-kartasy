@@ -21,4 +21,6 @@ jobs:
         if: steps.chk.outputs.ok == '1'
         with: { version: latest }
       - if: steps.chk.outputs.ok == '1'
-        run: supabase functions deploy check-solution --project-ref "$PROJECT_REF"
+        run: |
+          supabase functions deploy check-solution --project-ref "$PROJECT_REF"
+          supabase functions deploy check-open-answer --project-ref "$PROJECT_REF"
