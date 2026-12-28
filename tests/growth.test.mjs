@@ -62,3 +62,9 @@ test('мектеп есебі: сынып бойынша белсенділік,
   assert.deepEqual(A0.growth, {});
   assert.equal(sc.weak.find(w => w.id === 'ct.claim').of, 2);
 });
+
+test('апталық есеп: күн сайын оқыса да белсенді күн 7-ден аспайды', () => {
+  const st = C.initState();
+  for (let i = 0; i < 10; i++) C.applyClosed(st, CONTENT.tasks[i], true, NOW - i * DAY);
+  assert.equal(C.weekReport(st, { now: NOW, content: CONTENT }).days, 7);
+});
