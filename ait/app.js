@@ -5,7 +5,7 @@ import {
   aiAgreement, reviewQueue, taskStats, classPage, stateFromServer, bankFlags, guessOf,
   isDiag, diagItems, diagRounds, diagNext, diagGrowth, weekReport, reportText,
   assignProgress, assignCounts, assignSession, assignClass, wrongTasks, ASSIGN_N,
-  MOCK, mockItems, mockResult, classGrowth,
+  MOCK, mockItems, mockResult, classGrowth, schoolView,
 } from './lib/core.js';
 import { CONTENT } from './content/index.js';
 import { UI } from './i18n.js';
@@ -59,6 +59,15 @@ async function makeReal() {
       const m = must(await sb.rpc('ait_student', { sid: id }));
       return { name: m.name, state: stateFromServer(m), opens: m.opens || [], diag: m.diag || [], mocks: m.mocks || [] };
     },
+    // Ата-ана: байланысқан балалар және баланың карточкасы
+    async children() { return must(await sb.rpc('ait_children')) || []; },
+    async linkParent(code) { return must(await sb.rpc('link_parent', { code })); },
+    async child(id) {
+      const m = must(await sb.rpc('ait_child', { sid: id }));
+      return { name: m.name, state: stateFromServer(m), opens: m.opens || [], diag: m.diag || [], mocks: m.mocks || [] };
+    },
+    // Әдіскер: мектеп есебі
+    async school() { return must(await sb.rpc('ait_school', { na: diagItems(CONTENT, 'A').length, nb: diagItems(CONTENT, 'B').length })); },
     // Жауаптар алдымен телефонда сақталады, интернет болғанда жіберіледі
     async saveAttempt(me, task, answer, correct) {
       const key = 'ait.outbox.' + me.id;
@@ -101,7 +110,7 @@ const SAMPLE = {
   'aw.open.1': 'Менің ойымша, үй тапсырмасын толық алып тастау керек емес, бірақ азайту керек. Себебі оқушылар шаршайды. Мысалы, біздің сыныпта күніне 3 сағат кетеді. Кейбіреулер үй тапсырмасы білімді бекітеді дейді. Алайда аз, бірақ мақсатты тапсырма да жеткілікті. Қорыта айтқанда, сапасы маңызды.',
 };
 
-const demoName = role => ({ student: { kk: 'Сіз (демо оқушы)', ru: 'Вы (демо-ученик)' }, curator: { kk: 'Демо мұғалім', ru: 'Демо-учитель' }, methodist: { kk: 'Демо әдіскер', ru: 'Демо-методист' } })[role]?.[lang] || '';
+const demoName = role => ({ student: { kk: 'Сіз (демо оқушы)', ru: 'Вы (демо-ученик)' }, curator: { kk: 'Демо мұғалім', ru: 'Демо-учитель' }, methodist: { kk: 'Демо әдіскер', ru: 'Демо-методист' }, parent: { kk: 'Демо ата-ана', ru: 'Демо-родитель' } })[role]?.[lang] || '';
 
 function makeDemo() {
   const KEY = 'ait.demo.v1';
@@ -111,6 +120,7 @@ function makeDemo() {
     student: { id: 'me', role: 'student', display_name: lang === 'ru' ? 'Вы (демо-ученик)' : 'Сіз (демо оқушы)' },
     curator: { id: 'c0', role: 'curator', display_name: lang === 'ru' ? 'Демо-учитель' : 'Демо мұғалім', join_code: 'DEMO42' },
     methodist: { id: 'm0', role: 'methodist', display_name: lang === 'ru' ? 'Демо-методист' : 'Демо әдіскер' },
+    parent: { id: 'p0', role: 'parent', display_name: lang === 'ru' ? 'Демо-родитель' : 'Демо ата-ана' },
   };
   // 30 синтетикалық оқушы: әр модульге өз қабілеті бар.
   const names = ['Әлібек', 'Аружан', 'Дамир', 'Мадина', 'Ерасыл', 'Айгерім', 'Нұрсұлтан', 'Томирис', 'Ақжол', 'Дильназ', 'Санжар', 'Жансая', 'Арсен', 'Камила', 'Бекзат', 'Аяулым', 'Темірлан', 'Әсел', 'Алихан', 'Зере', 'Ислам', 'Мөлдір', 'Абылай', 'Інжу', 'Ерлан', 'Аида', 'Рамазан', 'Балжан', 'Мирас', 'Назерке'];
@@ -192,6 +202,19 @@ function makeDemo() {
       const mine = load();
       return assignClass([{ id: 'me', name: demoName('student'), attempts: mine.attempts }, ...syn], a, CONTENT);
     },
+    async children() { return [{ id: syn[6].id, name: syn[6].name }]; },
+    async linkParent() { return syn[6].name; },
+    async child(id) { return this.student(id); },
+    async school() {
+      const mine = load();
+      // Демо мектеп: үш синтетикалық сынып (мұғалімдердің аты ойдан шығарылған)
+      const classes = [
+        { id: 'c0', name: demoName('curator'), students: [{ attempts: mine.attempts, opens: mine.opens, mocks: loadM() }, ...syn.slice(0, 10)] },
+        { id: 'c1', name: lang === 'ru' ? 'Демо-учитель 2' : 'Демо мұғалім 2', students: syn.slice(10, 20) },
+        { id: 'c2', name: lang === 'ru' ? 'Демо-учитель 3' : 'Демо мұғалім 3', students: syn.slice(20) },
+      ];
+      return schoolView(classes, CONTENT);
+    },
     async student(id) {
       if (id === 'me') { const d = load(); return { name: demoName('student'), state: stateOf(d.attempts, d.opens), opens: d.opens.slice(), diag: d.attempts.filter(a => isDiag(a.task_id)), mocks: loadM() }; }
       const s = syn.find(x => x.id === id);
@@ -267,7 +290,8 @@ function header() {
 const TABS = {
   student: ['today', 'book', 'profile'],
   curator: ['klass', 'assign', 'queue', 'accuracy'],
-  methodist: ['bank', 'book'],
+  methodist: ['school', 'bank', 'book'],
+  parent: ['child'],
 };
 let tab = null;
 
@@ -289,7 +313,7 @@ async function route() {
 function renderAuth() {
   if (DEMO) {
     app.innerHTML = `<section class="panel hero"><h1>${t('title')}</h1><p>${t('tagline')}</p><h3>${t('pickRole')}</h3>
-      <div class="row">${['student', 'curator', 'methodist'].map(r => `<button data-role="${r}">${t(r)}</button>`).join('')}</div></section>`;
+      <div class="row">${['student', 'curator', 'methodist', 'parent'].map(r => `<button data-role="${r}">${t(r)}</button>`).join('')}</div></section>`;
     app.querySelectorAll('[data-role]').forEach(b => b.onclick = async () => { await api.signIn({ role: b.dataset.role }); me = await api.profile(); hist = null; route(); });
     return;
   }
@@ -299,7 +323,7 @@ function renderAuth() {
     <div class="row"><button id="si">${t('signIn')}</button></div>
     <details><summary>${t('signUp')}</summary>
       <label>${t('name')}<input id="nm"></label>
-      <label>${t('role')}<select id="rl"><option value="student">${t('student')}</option><option value="curator">${t('curator')}</option></select></label>
+      <label>${t('role')}<select id="rl"><option value="student">${t('student')}</option><option value="curator">${t('curator')}</option><option value="parent">${t('parent')}</option></select></label>
       <button id="su" class="ghost">${t('signUp')}</button></details>
     <p id="am" class="note"></p></section>`;
   const creds = () => ({ email: $('#em').value.trim(), password: $('#pw').value });
@@ -461,7 +485,7 @@ function openView(view, task, head, onResult, onNext) {
     const res = row.result ? sanitizeOpenResult(row.result, task) : sanitizeOpenResult({ criteria: task.rubric.map(c => ({ id: c.id, score: row.scores?.[c.id] })) }, task);
     const before = prev ? Math.round(fractionOf(prev, task) * maxOf(task)) : null;
     return `<div class="fb">${prev ? `<p><b>${t('revised')}:</b> ${before} → ${res.total} / ${res.max} (${res.total - before >= 0 ? '+' : ''}${res.total - before})</p>` : ''}<p class="big">${t('total')}: ${res.total} / ${res.max}</p>
-        <div class="crit">${res.criteria.map(c => { const r = task.rubric.find(x => x.id === c.id); return `<div><div class="b"><span>${esc(L(r.name))}</span><b>${c.score}/${c.max}</b></div>${c.feedback ? `<p>${esc(c.feedback)}</p>` : ''}${c.evidence ? `<p class="note">«${esc(c.evidence)}»</p>` : ''}</div>`; }).join('')}</div>
+        <div class="crit">${res.criteria.map(c => { const r = task.rubric.find(x => x.id === c.id); return `<div><div class="b"><span>${esc(L(r.name))}</span><b>${c.score}/${c.max}</b></div>${c.feedback ? `<p>${esc(c.feedback)}</p>` : ''}${c.evidence ? `<p class="note">«${esc(c.evidence)}»</p>` : ''}${c.score < c.max && task.anchors?.[c.id] ? `<details class="anc"><summary>${t('anchorShow')}</summary><p><span class="tag g">${c.max}</span> «${esc(L(task.anchors[c.id].full))}»</p><p><span class="tag y">${t('anchorPart')}</span> «${esc(L(task.anchors[c.id].part))}»</p></details>` : ''}</div>`; }).join('')}</div>
         ${res.summary ? `<p>${esc(res.summary)}</p>` : ''}${res.next_step ? `<p><b>${t('nextStep')}:</b> ${esc(res.next_step)}</p>` : ''}
         ${task.key ? prev || first ? `<p class="note">${esc(L(task.key))}</p>` : `<details class="rub" id="ky"><summary>${t('showKey')}</summary><p class="note">${esc(L(task.key))}</p></details>` : ''}
         <p class="note">${DEMO ? t('demoCheck') + ' ' : ''}${row.review_status === 'needs_review' ? t('lowConf') : ''}</p></div>`;
@@ -618,6 +642,7 @@ VIEWS.profile = async view => {
   const rounds = diagRounds(hist.diag, CONTENT);
   const rp = reportPanel(state, hist.opens, rounds, '');
   view.innerHTML = `<div class="grid2">${rp.html}${diagPanel(rounds)}</div>${mockPanel(hist.mocks)}<div class="grid2"><section class="panel"><h2>${t('modules')}</h2><div class="bars">${profile(state).map(m => bar(esc(L(MODULES.find(x => x.id === m.id).name)), m.score)).join('')}</div>
+      <h3>${t('parentCode')}</h3><p><b>${esc(DEMO ? 'DEMO-P7' : me.parent_code || '—')}</b></p><p class="note">${t('parentCodeNote')}</p>
       ${!DEMO && me.curator_id == null ? `<h3>${t('joinCode')}</h3><div class="row"><input id="jc" maxlength="12"><button id="jb" class="ghost">${t('join')}</button></div><p id="jm"></p>` : ''}</section>
     <section class="panel"><h2>${t('skills')}</h2><table class="tbl"><tbody>${SKILLS.map(s => { const st = skillStatus(s.id); return `<tr><td>${esc(L(s.name))}</td><td><span class="tag st-${st}">${t('status')[st]}</span></td><td>${pct(state.skills[s.id].p)}%</td></tr>`; }).join('')}</tbody></table>
       ${due.length ? `<p class="note">${t('status').due}: ${due.map(id => esc(L(SKILL[id].name))).join(', ')}</p>` : ''}</section></div>
@@ -663,18 +688,17 @@ VIEWS.klass = async view => {
   $('#kn').onclick = () => { koff += PAGE; VIEWS.klass(view); };
 };
 
-async function studentCard(view, id) {
-  const s = await api.student(id);
+async function studentCard(view, id, { load = x => api.student(x), back = () => VIEWS.klass(view) } = {}) {
+  const s = await load(id);
   const rounds = diagRounds(s.diag, CONTENT);
   const rp = reportPanel(s.state, s.opens, rounds, s.name);
-  view.innerHTML = `<button class="ghost sm" id="bk">${t('backToClass')}</button>
+  view.innerHTML = `${back ? `<button class="ghost sm" id="bk">${t('backToClass')}</button>` : ''}
     <section class="panel"><p class="kicker">${t('card')}</p><h2>${esc(s.name)}</h2><div class="bars">${profile(s.state).filter(m => !MODULES.find(x => x.id === m.id).draft).map(m => bar(modName(m.id), m.score)).join('')}</div></section>
     <div class="grid2">${rp.html}${diagPanel(rounds)}</div>${mockPanel(s.mocks)}
     <section class="panel"><h2>${t('skills')}</h2><table class="tbl"><tbody>${SKILLS.filter(x => !MODULES.find(m => m.id === x.module).draft).sort((a, b) => s.state.skills[a.id].p - s.state.skills[b.id].p)
       .map(x => `<tr><td>${esc(L(x.name))}</td><td>${s.state.skills[x.id].n}</td><td style="color:${colOf(s.state.skills[x.id].p)}"><b>${pct(s.state.skills[x.id].p)}%</b></td></tr>`).join('')}</tbody></table></section>`;
   wireCopy(view, rp.text);
-  $('#bk').onclick = () => VIEWS.klass(view);
-  window.scrollTo(0, 0);
+  if (back) { $('#bk').onclick = back; window.scrollTo(0, 0); }
 }
 
 VIEWS.assign = async view => {
@@ -728,6 +752,42 @@ VIEWS.accuracy = async view => {
 /* ======================================================================
    Methodist
    ====================================================================== */
+/* ======================================================================
+   Parent
+   ====================================================================== */
+let childId = null;
+VIEWS.child = async view => {
+  const kids = await api.children();
+  const linkForm = `<section class="panel"><h2>${t('linkChild')}</h2><p class="note">${t('linkChildNote')}</p>
+    <div class="row"><input id="pc" maxlength="16" style="max-width:200px"><button id="pl">${t('join')}</button></div><p id="pm"></p></section>`;
+  if (!kids.length) {
+    view.innerHTML = linkForm;
+  } else {
+    if (!kids.some(k => k.id === childId)) childId = kids[0].id;
+    view.innerHTML = `${kids.length > 1 ? `<div class="row">${kids.map(k => `<button class="${k.id === childId ? 'on' : 'ghost'} sm" data-kid="${esc(k.id)}">${esc(k.name)}</button>`).join('')}</div>` : ''}<div id="kc"></div>${DEMO ? '' : `<details class="panel"><summary>${t('linkChild')}</summary>${linkForm}</details>`}`;
+    view.querySelectorAll('[data-kid]').forEach(b => b.onclick = () => { childId = b.dataset.kid; VIEWS.child(view); });
+    await studentCard($('#kc'), childId, { load: id => api.child(id), back: null });
+  }
+  $('#pl')?.addEventListener('click', async () => { try { const n = await api.linkParent($('#pc').value.trim()); $('#pm').className = 'ok'; $('#pm').textContent = n; VIEWS.child(view); } catch (e) { $('#pm').className = 'err'; $('#pm').textContent = e.message; } });
+};
+
+/* ======================================================================
+   Methodist: school
+   ====================================================================== */
+VIEWS.school = async view => {
+  const sc = await api.school();
+  const mods = MODULES.filter(m => !m.draft);
+  const g = x => x ? `${x.before}→${x.after} <small class="delta">${x.after - x.before >= 0 ? '+' : ''}${x.after - x.before}</small>` : '—';
+  view.innerHTML = `<section class="panel"><h2>${t('school')}</h2><div class="stats">
+      <div><b>${sc.students}</b><span>${t('schoolStudents')}</span></div>
+      <div><b>${sc.active}</b><span>${t('schoolActive')}</span></div>
+      <div><b>${sc.rows.length}</b><span>${t('schoolClasses')}</span></div></div></section>
+    <section class="panel"><h2>${t('schoolWeak')}</h2>${sc.weak.length ? `<div class="bars">${sc.weak.map(w => `<div class="b"><span>${esc(L(SKILL[w.id].name))}</span><div class="t"><div class="f" style="width:${Math.round(100 * w.low / w.of)}%;background:var(--c4)"></div></div><b>${w.low}/${w.of}</b></div>`).join('')}</div><p class="note">${t('lowOf')}</p>` : `<p class="note">${t('empty')}</p>`}</section>
+    <section class="panel scroll" data-role="school"><table class="tbl"><thead><tr><th>${t('curator')}</th><th>${t('schoolStudents')}</th><th>${t('schoolActive')}</th>${mods.map(m => `<th>${modName(m.id)}</th>`).join('')}<th>${t('masteredAvg')}</th><th>${t('growthDiag')}</th><th>${t('growthMock')}</th></tr></thead><tbody>
+      ${sc.rows.map(r => `<tr><td><b>${esc(r.name)}</b></td><td>${r.n}</td><td>${r.active}</td>${mods.map(m => `<td style="color:${colOf((r.modules[m.id] ?? 0) / 100)}">${r.modules[m.id] ?? '—'}</td>`).join('')}<td>${r.mastered}</td><td>${g(r.growth?.diag)}</td><td>${g(r.growth?.mock)}</td></tr>`).join('')}</tbody></table>
+      <p class="note">${t('schoolNote')}</p></section>`;
+};
+
 VIEWS.bank = async (view, refresh = false) => {
   const st = await api.bank(refresh);
   view.innerHTML = `<section class="panel scroll"><div class="row"><p class="note" style="margin:0">${t('bankNote')}</p>${DEMO ? '' : `<button class="ghost sm" id="br">${t('recount')}</button>`}</div><table class="tbl"><thead><tr><th>ID</th><th>${t('task')}</th><th>${t('n')}</th><th>${t('p')}</th><th>${t('disc')}</th><th>${t('flags')}</th></tr></thead><tbody>

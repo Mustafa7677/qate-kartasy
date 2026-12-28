@@ -561,11 +561,10 @@ grant execute on function public.ait_me(), public.ait_student(uuid) to authentic
 -- Мұғалімге: сынып бойынша кіріс (A) → бақылау (B) диагностикасы және алғашқы → соңғы сынақ тест, модуль бойынша орташа.
 -- A: әр тапсырманың алғашқы жауабы, B: әр тапсырманың соңғы жауабы; форманы толық тапсырғандар ғана (na, nb — форма өлшемі).
 -- core.js classGrowth-пен бірдей.
-create or replace function public.ait_class_growth(na int default 20, nb int default 20) returns jsonb
+-- Ішкі функция: бір мұғалімнің сыныбы бойынша (ait_class_growth және ait_school шақырады, тікелей шақыруға болмайды)
+create or replace function public.ait_growth_of(me uuid, na int, nb int) returns jsonb
 language plpgsql stable security definer set search_path = public as $$
-declare me uuid := auth.uid();
 begin
-  if public.my_role() <> 'curator' then raise exception 'Тек мұғалім'; end if;
   return (
   with studs as (select id from public.profiles where curator_id = me and role = 'student'),
   d as (
@@ -603,5 +602,72 @@ begin
     'diag', (select case when n > 0 then jsonb_build_object('n', n, 'before', b, 'after', a, 'modules', coalesce(mods, '{}'::jsonb)) end from diag),
     'mock', (select case when n > 0 then jsonb_build_object('n', n, 'before', b, 'after', a, 'modules', coalesce(mods, '{}'::jsonb)) end from mock))));
 end $$;
+revoke all on function public.ait_growth_of(uuid, int, int) from public, anon, authenticated;
+create or replace function public.ait_class_growth(na int default 20, nb int default 20) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if public.my_role() <> 'curator' then raise exception 'Тек мұғалім'; end if;
+  return public.ait_growth_of(auth.uid(), na, nb);
+end $$;
 revoke all on function public.ait_class_growth(int, int) from public, anon;
 grant execute on function public.ait_class_growth(int, int) to authenticated;
+
+-- =====================================================================
+-- 7-нұсқа: әдіскердің мектеп есебі және ата-ананың беті
+-- Қайта іске қосуға қауіпсіз.
+-- =====================================================================
+-- Әдіскерге: әр мұғалімнің сыныбы — оқушы саны, 7 күнде белсенділер, модуль бойынша орташа, меңгерілген дағды, өсім;
+-- мектеп бойынша ең әлсіз дағдылар. core.js schoolView-мен бірдей.
+create or replace function public.ait_school(na int default 20, nb int default 20) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if public.my_role() <> 'methodist' then raise exception 'Тек әдіскер'; end if;
+  return (
+  with cur as (select id, display_name from public.profiles where role = 'curator'),
+  studs as (select p.id, p.curator_id from public.profiles p join cur c on c.id = p.curator_id where p.role = 'student'),
+  grid as (
+    select s.id, s.curator_id, m.module, coalesce(k.p, 0.2) p, k.last
+    from studs s cross join public.ait_skills_meta m
+    left join public.ait_skill k on k.student_id = s.id and k.skill = m.id),
+  per as (select id, curator_id, module, avg(p) sc from grid where module <> 'cr' group by 1, 2, 3),
+  st as (select id, curator_id, (select count(*) from grid g where g.id = s.id and g.p >= 0.85) mastered,
+                (select max(last) from grid g where g.id = s.id) last
+         from studs s),
+  rows as (
+    select c.id, c.display_name name,
+      (select count(*) from st where st.curator_id = c.id) n,
+      (select count(*) from st where st.curator_id = c.id and st.last >= now() - interval '7 days') active,
+      (select round(avg(mastered), 1) from st where st.curator_id = c.id) mastered,
+      (select jsonb_object_agg(module, v) from (select module, round((100 * avg(sc))::numeric)::int v from per where per.curator_id = c.id group by module) z) modules,
+      public.ait_growth_of(c.id, na, nb) growth
+    from cur c)
+  select jsonb_build_object(
+    'rows', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'name', name, 'n', n, 'active', active, 'mastered', coalesce(mastered, 0),
+                       'modules', coalesce(modules, '{}'::jsonb), 'growth', growth) order by name) from rows where n > 0), '[]'::jsonb),
+    'students', (select count(*) from studs),
+    'active', (select count(*) from st where last >= now() - interval '7 days'),
+    'weak', coalesce((select jsonb_agg(jsonb_build_object('id', skill, 'low', low, 'of', ofn) order by low desc, skill) from (
+               select k.skill, count(*) filter (where k.p < 0.5) low, count(*) ofn
+               from public.ait_skill k join studs s on s.id = k.student_id
+               join public.ait_skills_meta sm on sm.id = k.skill and not sm.draft
+               where k.n > 0 group by k.skill order by low desc, k.skill limit 5) w), '[]'::jsonb)));
+end $$;
+revoke all on function public.ait_school(int, int) from public, anon;
+grant execute on function public.ait_school(int, int) to authenticated;
+
+-- Ата-анаға: байланысқан балалары (schema.sql: parent_links, link_parent) және бір баланың күйі
+create or replace function public.ait_children() returns jsonb
+language sql stable security definer set search_path = public as $$
+  select coalesce(jsonb_agg(jsonb_build_object('id', p.id, 'name', p.display_name) order by p.display_name), '[]'::jsonb)
+  from public.parent_links l join public.profiles p on p.id = l.student_id where l.parent_id = auth.uid()
+$$;
+create or replace function public.ait_child(sid uuid) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare nm text;
+begin
+  if public.my_role() <> 'parent' or not public.is_my_child(sid) then raise exception 'Бала табылмады'; end if;
+  select display_name into nm from public.profiles where id = sid;
+  return public.ait_state3(sid) || jsonb_build_object('name', nm);
+end $$;
+revoke all on function public.ait_children(), public.ait_child(uuid) from public, anon;
+grant execute on function public.ait_children(), public.ait_child(uuid) to authenticated;
