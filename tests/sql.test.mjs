@@ -214,6 +214,49 @@ test('SQL: диагностика ait_me-де қайтады, күй core.js-п�
   await assert.rejects(as(db, A, 'select ait_state($1)', [B]));          // ішкі функция жабық
 });
 
+test('SQL: мұғалім тапсырмасы — құқықтар, оқушыға көрінуі, прогресс core.js-пен бірдей; қателер тізімі', async () => {
+  const db = await makeDb();
+  const T = uid(1), T2 = uid(2), A = uid(100), B = uid(101), X = uid(102);
+  await users(db, [[T, 'curator', 'T'], [T2, 'curator', 'T2'], [A, 'student', 'Аружан'], [B, 'student', 'Дамир'], [X, 'student', 'Бөтен']]);
+  await db.query('update profiles set curator_id = $1 where id in ($2, $3)', [T, A, B]);
+  await db.query('update profiles set curator_id = $1 where id = $2', [T2, X]);
+  // тек мұғалім, тек өз атынан, тек бар дағдылар
+  await assert.rejects(as(db, A, "insert into ait_assign(curator_id, title, skills, due) values ($1, 'x', '{ct.assume}', current_date)", [A]));
+  await assert.rejects(as(db, T, "insert into ait_assign(curator_id, title, skills, due) values ($1, 'x', '{ct.assume}', current_date)", [T2]));
+  await assert.rejects(as(db, T, "insert into ait_assign(curator_id, title, skills, due) values ($1, 'x', '{no.such}', current_date)", [T]));
+  const created = new Date(Date.now() - 2 * DAY).toISOString();
+  await as(db, T, "insert into ait_assign(curator_id, title, skills, due, created_at) values ($1, 'Болжам', '{ct.assume,qd.corr}', current_date + 3, $2)", [T, created]);
+  await assert.rejects(as(db, T, "update ait_assign set title = 'y'"));
+  const aid = (await db.query('select id from ait_assign')).rows[0].id;
+  assert.equal((await as(db, A, 'select count(*)::int c from ait_assign'))[0].c, 1);
+  assert.equal((await as(db, X, 'select count(*)::int c from ait_assign'))[0].c, 0);   // басқа мұғалімнің оқушысы
+  // жауаптар
+  const ev = [['ct.assume.1', -3 * DAY, true], ['ct.assume.1', -DAY, false], ['ct.assume.2', -DAY + 1000, true], ['qd.corr.1', -DAY + 2000, true],
+    ['dA.qd.corr', -DAY + 3000, false], ['aw.link.1', -DAY + 4000, false], ['ct.assume.3', -DAY + 5000, true]];
+  const rows = ev.map(([id, dt, ok]) => ({ task_id: id, skill: (CONTENT.tasks.find(t => t.id === id) || CONTENT.diag.find(t => t.id === id)).skill, correct: ok, created_at: new Date(Date.now() + dt).toISOString() }));
+  for (const r of rows) await as(db, A, 'insert into ait_attempts(student_id, task_id, skill, correct, created_at) values ($1,$2,$3,$4,$5)', [A, r.task_id, r.skill, r.correct, r.created_at]);
+  const me = (await as(db, A, 'select ait_me() as m'))[0].m;
+  assert.equal(me.assign.length, 1);
+  const a = { ...me.assign[0], created_at: created };
+  assert.deepEqual(me.assign[0].counts, C.assignCounts(rows, a, CONTENT));
+  assert.deepEqual(me.assign[0].counts, { 'ct.assume': 3, 'qd.corr': 1 });
+  assert.deepEqual(me.wrong, C.wrongTasks(rows));
+  assert.deepEqual(me.wrong, ['aw.link.1', 'ct.assume.1']);
+  // мұғалімнің прогресі
+  const pr = (await as(db, T, 'select ait_assign_progress($1) as p', [aid]))[0].p;
+  assert.equal(pr.total, 2);
+  assert.deepEqual(pr.rows.find(r => r.name === 'Аружан').counts, { 'ct.assume': 3, 'qd.corr': 1 });
+  assert.deepEqual(pr.rows.find(r => r.name === 'Дамир').counts, { 'ct.assume': 0, 'qd.corr': 0 });
+  await assert.rejects(as(db, T2, 'select ait_assign_progress($1)', [aid]));
+  await assert.rejects(as(db, A, 'select ait_assign_progress($1)', [aid]));
+  await assert.rejects(as(db, A, 'select ait_state2($1)', [B]));
+  // мұғалім өз тапсырмасын жоя алады, басқасы жоя алмайды
+  await as(db, T2, 'delete from ait_assign');
+  assert.equal((await db.query('select count(*)::int c from ait_assign')).rows[0].c, 1);
+  await as(db, T, 'delete from ait_assign');
+  assert.equal((await db.query('select count(*)::int c from ait_assign')).rows[0].c, 0);
+});
+
 test('Жүктеме: 600 оқушы, 36 мыңнан астам жауап — мұғалім беті мен әдіскер статистикасы', async () => {
   const db = await makeDb();
   const N = 600, PER = 60, curator = uid(1), M = uid(3);

@@ -424,3 +424,74 @@ end $$;
 revoke all on function public.ait_me() from public, anon;
 revoke all on function public.ait_student(uuid) from public, anon;
 grant execute on function public.ait_me(), public.ait_student(uuid) to authenticated;
+
+-- =====================================================================
+-- 4-нұсқа: мұғалімнің тапсырмасы және қателермен жұмыс
+-- Қайта іске қосуға қауіпсіз.
+-- =====================================================================
+create table if not exists public.ait_assign (
+  id uuid primary key default gen_random_uuid(),
+  curator_id uuid not null references public.profiles(id) on delete cascade,
+  title text not null check (char_length(title) between 1 and 120),
+  skills text[] not null check (cardinality(skills) between 1 and 8),
+  due date not null,
+  created_at timestamptz not null default now()
+);
+create index if not exists ait_assign_curator on public.ait_assign(curator_id, due desc);
+alter table public.ait_assign enable row level security;
+
+drop policy if exists ait_assign_read on public.ait_assign;
+create policy ait_assign_read on public.ait_assign for select using (
+  curator_id = (select auth.uid())
+  or curator_id = (select p.curator_id from public.profiles p where p.id = (select auth.uid())));
+drop policy if exists ait_assign_insert on public.ait_assign;
+create policy ait_assign_insert on public.ait_assign for insert with check (
+  curator_id = (select auth.uid()) and public.my_role() = 'curator'
+  and skills <@ (select array_agg(id) from public.ait_skills_meta));
+drop policy if exists ait_assign_delete on public.ait_assign;
+create policy ait_assign_delete on public.ait_assign for delete using (curator_id = (select auth.uid()));
+revoke update on public.ait_assign from authenticated, anon;
+
+-- Бір оқушының бір тапсырма бойынша прогресі: әр дағдыға тапсырма берілгеннен кейінгі жаттығу жауаптары
+create or replace function public.ait_assign_counts(sid uuid, a public.ait_assign) returns jsonb
+language sql stable security definer set search_path = public as $$
+  select coalesce(jsonb_object_agg(s, c), '{}'::jsonb) from (
+    select s, (select count(*) from public.ait_attempts t where t.student_id = sid and t.skill = s
+               and t.created_at >= a.created_at and t.task_id !~ '^d[AB]\.') c
+    from unnest(a.skills) s) x
+$$;
+revoke all on function public.ait_assign_counts(uuid, public.ait_assign) from public, anon, authenticated;
+
+-- Оқушы күйіне: белсенді тапсырмалар (мерзімі өткеніне 7 күннен аспаған) және соңғы жауабы қате тапсырмалар
+create or replace function public.ait_state2(sid uuid) returns jsonb language sql stable security definer set search_path = public as $$
+  select public.ait_state(sid) || jsonb_build_object(
+    'assign', coalesce((select jsonb_agg(jsonb_build_object('id', a.id, 'title', a.title, 'skills', to_jsonb(a.skills), 'due', a.due,
+                 'created_at', a.created_at, 'counts', public.ait_assign_counts(sid, a)) order by a.due)
+               from public.ait_assign a join public.profiles p on p.id = sid and a.curator_id = p.curator_id
+               where a.due >= current_date - 7), '[]'::jsonb),
+    'wrong', coalesce((select jsonb_agg(task_id order by created_at desc) from (
+               select * from (select distinct on (task_id) task_id, correct, created_at from public.ait_attempts
+                              where student_id = sid and task_id !~ '^d[AB]\.' order by task_id, created_at desc) last
+               where not correct order by created_at desc limit 30) w), '[]'::jsonb))
+$$;
+revoke all on function public.ait_state2(uuid) from public, anon, authenticated;
+
+create or replace function public.ait_me() returns jsonb language sql stable security definer set search_path = public as $$
+  select public.ait_state2(auth.uid())
+$$;
+
+-- Мұғалімге: тапсырма бойынша сынып прогресі
+create or replace function public.ait_assign_progress(aid uuid, lim int default 500) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare a public.ait_assign;
+begin
+  if public.my_role() <> 'curator' then raise exception 'Тек мұғалім'; end if;
+  select * into a from public.ait_assign where id = aid and curator_id = auth.uid();
+  if not found then raise exception 'Тапсырма табылмады'; end if;
+  return (select jsonb_build_object('total', count(*), 'rows', coalesce(jsonb_agg(r order by r->>'name'), '[]'::jsonb)) from (
+    select jsonb_build_object('id', p.id, 'name', p.display_name, 'counts', public.ait_assign_counts(p.id, a)) r
+    from public.profiles p where p.curator_id = auth.uid() and p.role = 'student'
+    order by p.display_name limit least(greatest(lim, 1), 2000)) x);
+end $$;
+revoke all on function public.ait_assign_progress(uuid, int) from public, anon;
+grant execute on function public.ait_me(), public.ait_assign_progress(uuid, int) to authenticated;

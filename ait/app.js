@@ -4,6 +4,7 @@ import {
   buildSession, profile, mastered, streak, replay, sanitizeOpenResult, words, demoCheckOpen, fractionOf, maxOf,
   aiAgreement, reviewQueue, taskStats, classPage, stateFromServer, bankFlags, guessOf,
   isDiag, diagItems, diagRounds, diagNext, diagGrowth, weekReport, reportText,
+  assignProgress, assignCounts, assignSession, assignClass, wrongTasks, ASSIGN_N,
 } from './lib/core.js';
 import { CONTENT } from './content/index.js';
 import { UI } from './i18n.js';
@@ -45,8 +46,12 @@ async function makeReal() {
     // Оқушы: бүкіл тарих емес, серверде есептелген күй (ait_me)
     async mine() {
       const m = must(await sb.rpc('ait_me'));
-      return { state: stateFromServer(m), opens: (m.opens || []).slice().reverse(), diag: m.diag || [] };
+      return { state: stateFromServer(m), opens: (m.opens || []).slice().reverse(), diag: m.diag || [], assign: m.assign || [], wrong: m.wrong || [] };
     },
+    // Мұғалімнің тапсырмалары
+    async assignList() { return must(await sb.from('ait_assign').select('*').order('due', { ascending: false }).limit(50)); },
+    async assignCreate(me, a) { must(await sb.from('ait_assign').insert({ curator_id: me.id, title: a.title, skills: a.skills, due: a.due })); },
+    async assignProgress(id) { return must(await sb.rpc('ait_assign_progress', { aid: id })); },
     // Мұғалім: өз оқушысының карточкасы
     async student(id) {
       const m = must(await sb.rpc('ait_student', { sid: id }));
@@ -120,10 +125,17 @@ function makeDemo() {
       attempts.push({ student_id: 's' + i, task_id: tk.id, correct: r() < Math.min(.99, pOk), created_at: new Date(now - (k - j) * DAY / 2 - r() * DAY * (i % 6)).toISOString() });
     }
     // Кіріс диагностика (A) ~30 күн бұрын, үштен екісінде бақылау (B) кеше: жаттығудан кейінгі өсім.
-    const diagAt = (form, daysAgo, k) => diagItems(CONTENT, form).forEach((tk, q) => attempts.push({ student_id: 's' + i, task_id: tk.id, skill: tk.skill,
-      correct: r() < Math.min(.97, ab[SKILL[tk.skill].module] * k), created_at: new Date(now - daysAgo * DAY + q * 40000).toISOString() }));
-    diagAt('A', 30 + (i % 4), 0.75);
-    if (i % 3) diagAt('B', 1 + (i % 2), 1.2);
+    const diagAt = (form, daysAgo, k, plus = 0) => diagItems(CONTENT, form).forEach((tk, q) => attempts.push({ student_id: 's' + i, task_id: tk.id, skill: tk.skill,
+      correct: r() < Math.min(.97, ab[SKILL[tk.skill].module] * k + plus), created_at: new Date(now - daysAgo * DAY + q * 40000).toISOString() }));
+    // Мұғалімнің демо тапсырмасы (5 күн бұрын берілген): көп оқушы оны ішінара не толық орындаған.
+    for (const sk of ['ct.assume', 'qd.corr']) {
+      const m = Math.min(4, Math.floor(r() * 6));
+      const pool = CONTENT.tasks.filter(x => x.skill === sk);
+      for (let q = 0; q < m; q++) attempts.push({ student_id: 's' + i, task_id: pool[q % pool.length].id, skill: sk,
+        correct: r() < ab[SKILL[sk].module], created_at: new Date(now - r() * 4 * DAY).toISOString() });
+    }
+    diagAt('A', 30 + (i % 4), 0.8);
+    if (i % 3) diagAt('B', 1 + (i % 2), 1.0, 0.2);
     for (let j = 0; j < 2; j++) {
       const o = CONTENT.open[Math.floor(r() * CONTENT.open.length)];
       const ai = Object.fromEntries(o.rubric.map(c => [c.id, Math.min(c.max, Math.round(c.max * ab[o.module] * (0.6 + 0.8 * r())))]));
@@ -136,6 +148,12 @@ function makeDemo() {
     }
     return { id: 's' + i, name: n + ' ' + 'ABDEKMNST'[i % 9] + '.', attempts, opens };
   });
+  // Мұғалімнің тапсырмалары: демо мұғалім жасайды, демо оқушы сол браузерде көреді.
+  const AKEY = 'ait.demo.assign.v1';
+  const seedAssign = () => [{ id: 'a0', title: lang === 'ru' ? 'Допущения и причины' : 'Болжам мен себеп', skills: ['ct.assume', 'qd.corr'],
+    due: new Date(now + 2 * DAY).toISOString().slice(0, 10), created_at: new Date(now - 5 * DAY).toISOString() }];
+  const loadA = () => { try { return JSON.parse(localStorage.getItem(AKEY)) || seedAssign(); } catch { return seedAssign(); } };
+  const saveA = xs => localStorage.setItem(AKEY, JSON.stringify(xs));
   const weekOf = atts => { const xs = atts.filter(a => !isDiag(a.task_id) && +new Date(a.created_at) > Date.now() - 7 * DAY); return { n: xs.length, ok: xs.filter(a => a.correct).length }; };
   const stateOf = (atts, opens) => { const st = replay(atts, opens, CONTENT); st.week = weekOf(atts); return st; };
   const allOpens = () => [...load().opens.map(o => ({ ...o, name: demoName('student') })), ...syn.flatMap(s => s.opens)].sort((a, b) => b.created_at.localeCompare(a.created_at));
@@ -148,7 +166,20 @@ function makeDemo() {
     async signOut() { current = null; },
     async profile() { return current && { ...current, display_name: demoName(current.role) }; },
     async joinCurator() { return demoName('curator'); },
-    async mine() { const d = load(); return { state: stateOf(d.attempts, d.opens), opens: d.opens.slice(), diag: d.attempts.filter(a => isDiag(a.task_id)) }; },
+    async mine() {
+      const d = load();
+      const today = new Date().toISOString().slice(0, 10);
+      const assign = loadA().filter(a => a.due >= new Date(Date.now() - 7 * DAY).toISOString().slice(0, 10) || a.due >= today)
+        .map(a => ({ ...a, counts: assignCounts(d.attempts, a, CONTENT) }));
+      return { state: stateOf(d.attempts, d.opens), opens: d.opens.slice(), diag: d.attempts.filter(a => isDiag(a.task_id)), assign, wrong: wrongTasks(d.attempts) };
+    },
+    async assignList() { return loadA().slice().sort((a, b) => b.due.localeCompare(a.due)); },
+    async assignCreate(me, a) { saveA([{ ...a, id: 'a' + Date.now(), created_at: new Date().toISOString() }, ...loadA()]); },
+    async assignProgress(id) {
+      const a = loadA().find(x => x.id === id);
+      const mine = load();
+      return assignClass([{ id: 'me', name: demoName('student'), attempts: mine.attempts }, ...syn], a, CONTENT);
+    },
     async student(id) {
       if (id === 'me') { const d = load(); return { name: demoName('student'), state: stateOf(d.attempts, d.opens), opens: d.opens.slice(), diag: d.attempts.filter(a => isDiag(a.task_id)) }; }
       const s = syn.find(x => x.id === id);
@@ -188,7 +219,7 @@ let api, me, state, hist;
 const readKey = () => 'ait.read.' + (me?.id || 'x');
 async function loadMine() {
   const m = await api.mine(me);
-  state = m.state; hist = { opens: m.opens, diag: m.diag || [] };
+  state = m.state; hist = { opens: m.opens, diag: m.diag || [], assign: m.assign || [], wrong: m.wrong || [] };
   for (const id of JSON.parse(localStorage.getItem(readKey()) || '[]')) markRead(state, id);
   api.flush(me).catch(() => {});
 }
@@ -213,7 +244,7 @@ function header() {
 
 const TABS = {
   student: ['today', 'book', 'profile'],
-  curator: ['klass', 'queue', 'accuracy'],
+  curator: ['klass', 'assign', 'queue', 'accuracy'],
   methodist: ['bank', 'book'],
 };
 let tab = null;
@@ -291,7 +322,14 @@ function startDiag() {
 VIEWS.today = async view => {
   const ses = buildSession(state, CONTENT);
   const prof = profile(state);
-  view.innerHTML = diagBanner() + `<div class="grid2">
+  const today = new Date().toISOString().slice(0, 10);
+  const open = hist.assign.filter(a => !assignProgress(a, a.counts).done);
+  const cards = open.map(a => { const pr = assignProgress(a, a.counts); return `<section class="panel asg"><p class="kicker">${t('assignFrom')} · ${a.due < today ? `<span class="warn">${t('overdue')}</span>` : `${t('until')} ${fmtDate(Date.parse(a.due + 'T12:00:00Z'))}`}</p>
+    <h2>${esc(a.title)}</h2><p class="note">${a.skills.map(x => esc(L(SKILL[x]?.name || x))).join(', ')} · ${t('perSkill')}</p>
+    <div class="prog"><div style="width:${pr.pct}%"></div></div><p class="note">${pr.pct}%</p><button data-asg="${esc(a.id)}">${t('doIt')}</button></section>`; }).join('');
+  const wrong = hist.wrong.filter(id => TASK[id]);
+  const mist = wrong.length ? `<section class="panel"><p class="kicker">${t('mistakes')} · ${wrong.length}</p><p>${t('mistakesText')}</p><button class="ghost" id="mk">${t('start')}</button></section>` : '';
+  view.innerHTML = diagBanner() + cards + mist + `<div class="grid2">
     <section class="panel"><p class="kicker">${t('today20')}</p>
       <h2>${esc(L(SKILL[ses.target].name))}</h2>
       <p class="note">${esc(L(MODULES.find(m => m.id === ses.module).name))} · ${Math.round(ses.minutes)} ${t('minutes')}</p>
@@ -301,6 +339,8 @@ VIEWS.today = async view => {
       <div class="bars">${prof.map(m => bar(esc(L(MODULES.find(x => x.id === m.id).name)), m.score)).join('')}</div></section></div>`;
   $('#go').onclick = () => runSession(ses.items);
   $('#dg')?.addEventListener('click', startDiag);
+  view.querySelectorAll('[data-asg]').forEach(b => b.onclick = () => { const a = hist.assign.find(x => x.id === b.dataset.asg); const items = assignSession(state, CONTENT, a, a.counts); if (items.length) runSession(items); });
+  $('#mk')?.addEventListener('click', () => runSession(wrong.slice(0, 8).map(id => ({ kind: 'task', id }))));
   $('#dl')?.addEventListener('click', () => { sessionStorage.setItem('ait.diagLater.' + me.id, '1'); VIEWS.today(view); });
 };
 
@@ -318,7 +358,11 @@ async function runSession(items, { diag = false } = {}) {
       closed++; if (correct) ok++; touched.add(TASK[it.id].skill);
       applyClosed(state, TASK[it.id], correct);
       if (it.kind === 'diag') hist.diag.push({ task_id: it.id, skill: TASK[it.id].skill, correct, created_at: new Date().toISOString() });
-      else if (state.week) { state.week.n++; if (correct) state.week.ok++; }
+      else {
+        if (state.week) { state.week.n++; if (correct) state.week.ok++; }
+        for (const a of hist.assign) if (a.skills.includes(TASK[it.id].skill)) a.counts[TASK[it.id].skill] = (a.counts[TASK[it.id].skill] | 0) + 1;
+        hist.wrong = hist.wrong.filter(x => x !== it.id); if (!correct) hist.wrong.unshift(it.id);
+      }
       api.saveAttempt(me, TASK[it.id], answer, correct).catch(e => console.warn('saved offline', e));
     }, () => { i++; step(); }, { diag: it.kind === 'diag' });
     if (it.kind === 'open') return openView(view, OPEN[it.id], head, row => {
@@ -516,6 +560,33 @@ async function studentCard(view, id) {
   $('#bk').onclick = () => VIEWS.klass(view);
   window.scrollTo(0, 0);
 }
+
+VIEWS.assign = async view => {
+  const list = await api.assignList();
+  const in7 = new Date(Date.now() + 7 * DAY).toISOString().slice(0, 10);
+  const mods = MODULES.filter(m => !m.draft);
+  view.innerHTML = `<section class="panel"><h2>${t('assignNew')}</h2>
+      <label>${t('aTitle')}<input id="at" maxlength="120"></label>
+      <label>${t('due')}<input id="ad" type="date" value="${in7}"></label>
+      <p class="note">${t('pickSkills')}</p>
+      ${mods.map(m => `<details class="skill"><summary><span>${modName(m.id)}</span></summary>${SKILLS.filter(x => x.module === m.id).map(x => `<label class="opt"><input type="checkbox" name="as" value="${x.id}"> ${esc(L(x.name))}</label>`).join('')}</details>`).join('')}
+      <div class="row"><button id="ac">${t('aCreate')}</button></div><p id="am"></p></section>
+    <section class="panel"><h2>${t('assign')}</h2>${list.length ? list.map(a => `<div class="hrow"><span>${fmtDate(Date.parse(a.due + 'T12:00:00Z'))}</span><span><b>${esc(a.title)}</b> · ${a.skills.map(x => esc(L(SKILL[x]?.name || x))).join(', ')}</span><button class="ghost sm" data-ap="${esc(a.id)}">${t('progress')}</button></div><div id="ap-${esc(a.id)}"></div>`).join('') : `<p class="note">${t('noAssign')}</p>`}</section>`;
+  $('#ac').onclick = async () => {
+    const title = $('#at').value.trim(), due = $('#ad').value, skills = [...view.querySelectorAll('input[name=as]:checked')].map(x => x.value);
+    if (!title || !due || !skills.length || skills.length > 8) { $('#am').className = 'err'; $('#am').textContent = t('pickSkills'); return; }
+    try { await api.assignCreate(me, { title, due, skills }); VIEWS.assign(view); } catch (e) { $('#am').className = 'err'; $('#am').textContent = e.message; }
+  };
+  view.querySelectorAll('[data-ap]').forEach(b => b.onclick = async () => {
+    const box = $('#ap-' + CSS.escape(b.dataset.ap)), a = list.find(x => x.id === b.dataset.ap);
+    if (box.innerHTML) { box.innerHTML = ''; return; }
+    const pr = await api.assignProgress(a.id);
+    const rows = pr.rows.map(r => ({ ...r, p: assignProgress(a, r.counts) })).sort((x, y) => x.p.pct - y.p.pct || x.name.localeCompare(y.name));
+    const done = rows.filter(r => r.p.done).length;
+    box.innerHTML = `<p><b>${done} / ${pr.total}</b> ${t('doneN')}</p><table class="tbl"><thead><tr><th>${t('student_')}</th>${a.skills.map(x => `<th>${esc(L(SKILL[x]?.name || x))}</th>`).join('')}<th>%</th></tr></thead><tbody>
+      ${rows.map(r => `<tr><td>${esc(r.name)}</td>${r.p.per.map(q => `<td class="${q.n >= q.need ? 'good' : ''}">${q.n}/${q.need}</td>`).join('')}<td><b>${r.p.pct}%</b></td></tr>`).join('')}</tbody></table>`;
+  });
+};
 
 VIEWS.queue = async view => {
   const q = await api.queue(30);
