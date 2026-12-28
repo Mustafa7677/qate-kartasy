@@ -600,3 +600,36 @@ export function classGrowth(students, content) {
   }
   return out;
 }
+
+/* ---------------- Әдіскер: мектеп есебі (ait_school-пен бірдей) ---------------- */
+// classes: [{ id, name, students: [{ attempts, opens, mocks }] }]
+export function schoolView(classes, content, now = Date.now()) {
+  const live = MODULES.filter(m => !m.draft).map(m => m.id);
+  const r1 = x => Math.round(10 * x) / 10;
+  const all = [];
+  const rows = classes.map(c => {
+    const st = c.students.map(s => {
+      const state = replay(s.attempts || [], s.opens || [], content);
+      const last = Math.max(0, ...SKILLS.map(k => state.skills[k.id].last || 0));
+      const raw = Object.fromEntries(live.map(m => {
+        const xs = SKILLS.filter(k => k.module === m).map(k => state.skills[k.id]?.p ?? BKT.p0);
+        return [m, xs.reduce((a, b) => a + b, 0) / xs.length];
+      }));
+      const x = { state, last, raw, mastered: mastered(state) };
+      all.push(x); return x;
+    });
+    if (!st.length) return null;
+    return {
+      id: c.id, name: c.name, n: st.length,
+      active: st.filter(x => x.last >= now - 7 * DAY).length,
+      mastered: r1(st.reduce((a, x) => a + x.mastered, 0) / st.length),
+      modules: Object.fromEntries(live.map(m => [m, Math.round(100 * st.reduce((a, x) => a + x.raw[m], 0) / st.length)])),
+      growth: classGrowth(c.students, content),
+    };
+  }).filter(Boolean).sort((a, b) => a.name.localeCompare(b.name));
+  const weak = SKILLS.filter(k => !MODULES.find(m => m.id === k.module)?.draft).map(k => {
+    const xs = all.map(x => x.state.skills[k.id]).filter(x => x.n > 0);
+    return { id: k.id, low: xs.filter(x => x.p < 0.5).length, of: xs.length };
+  }).filter(w => w.of).sort((a, b) => b.low - a.low || a.id.localeCompare(b.id)).slice(0, 5);
+  return { rows, students: all.length, active: all.filter(x => x.last >= now - 7 * DAY).length, weak };
+}

@@ -39,3 +39,26 @@ test('сыныптың өсімі: A-ның алғашқы, B-ның соңғы 
   assert.deepEqual(g.mock, { n: 1, before: 50, after: 75, modules: { ct: { before: 50, after: 80 }, qd: { before: 40, after: 70 } } });
   assert.deepEqual(C.classGrowth([s3], CONTENT), {});
 });
+
+test('деңгей үлгілері: әр ашық тапсырманың әр критерийінде толық және ішінара үлгі бар, екі тілде', () => {
+  for (const o of CONTENT.open) for (const c of o.rubric) {
+    const a = o.anchors?.[c.id];
+    assert.ok(a, `${o.id}.${c.id}`);
+    for (const k of ['full', 'part']) for (const l of ['kk', 'ru']) assert.ok(a[k][l]?.length > 5, `${o.id}.${c.id}.${k}.${l}`);
+  }
+});
+
+test('мектеп есебі: сынып бойынша белсенділік, модуль орташасы, өсім; бос сынып көрсетілмейді', () => {
+  const tk = CONTENT.tasks.find(t => t.skill === 'ct.claim');
+  const s1 = { attempts: [at(tk, NOW - DAY, true), at(tk, NOW - DAY + 1, true)] };
+  const s2 = { attempts: [at(tk, NOW - 10 * DAY, false)] };
+  const s3 = { attempts: [] };
+  const sc = C.schoolView([{ id: 'b', name: 'B', students: [s3] }, { id: 'a', name: 'A', students: [s1, s2] }, { id: 'z', name: 'Z', students: [] }], CONTENT, NOW);
+  assert.deepEqual(sc.rows.map(r => r.name), ['A', 'B']);
+  assert.equal(sc.students, 3); assert.equal(sc.active, 1);
+  const A0 = sc.rows[0];
+  assert.equal(A0.n, 2); assert.equal(A0.active, 1); assert.ok(A0.modules.ct > sc.rows[1].modules.ct);
+  assert.deepEqual(Object.keys(A0.modules).sort(), ['aw', 'ct', 'qd', 'rc']);
+  assert.deepEqual(A0.growth, {});
+  assert.equal(sc.weak.find(w => w.id === 'ct.claim').of, 2);
+});

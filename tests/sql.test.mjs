@@ -362,3 +362,44 @@ test('SQL: доработка бір рет, шеберлікке кірмейд
   assert.deepEqual((await as(db, T2, 'select ait_class_growth($1, $2) as g', [A.length, B.length]))[0].g, {});
   await assert.rejects(as(db, S[0], 'select ait_class_growth()'));
 });
+
+test('SQL: әдіскердің мектеп есебі core.js schoolView-мен бірдей; ата-ана тек өз баласын көреді', async () => {
+  const db = await makeDb();
+  const T1 = uid(1), T2 = uid(2), M = uid(3), P = uid(4), P2 = uid(5);
+  const S = Array.from({ length: 8 }, (_, i) => uid(100 + i));
+  await users(db, [[T1, 'curator', 'Alpha'], [T2, 'curator', 'Beta'], [P, 'parent', 'P'], [P2, 'parent', 'P2'], ...S.map((id, i) => [id, 'student', 'S' + i])]);
+  await db.query("insert into auth.users values ($1, $2, $3)", [M, 'm@x', { role: 'student', display_name: 'M' }]);
+  await db.query("update profiles set role = 'methodist' where id = $1", [M]);
+  await db.query('update profiles set curator_id = $1 where id = any($2)', [T1, S.slice(0, 5)]);
+  await db.query('update profiles set curator_id = $1 where id = any($2)', [T2, S.slice(5)]);
+  const ev = synth(8, 25, 5).map(e => ({ ...e, at: Date.now() - (e.s % 2 ? 12 : 1) * DAY + (e.at - T0) / 100 }));
+  await load(db, ev, T1);
+  const A = C.diagItems(CONTENT, 'A'), B = C.diagItems(CONTENT, 'B');
+  const extra = {};
+  for (const i of [0, 1, 5]) {
+    const xs = [...A.map((tk, j) => ({ task_id: tk.id, skill: tk.skill, correct: (i + j) % 3 === 0, created_at: new Date(Date.now() - DAY / 4 + j * 1000).toISOString() })),  // триггер жазу ретімен қолданады: ev-тен кейін
+                ...B.map((tk, j) => ({ task_id: tk.id, skill: tk.skill, correct: (i + j) % 2 === 0, created_at: new Date(Date.now() - DAY / 8 + j * 1000).toISOString() }))];
+    for (const a of xs) await db.query('insert into ait_attempts(student_id, task_id, skill, correct, guess, created_at) values ($1,$2,$3,$4,$5,$6)', [S[i], a.task_id, a.skill, a.correct, C.guessOf(CONTENT.diag.find(t => t.id === a.task_id)), a.created_at]);
+    extra[i] = xs;
+  }
+  const studs = coreStudents(ev, 8).map((s, i) => ({ ...s, attempts: [...s.attempts, ...(extra[i] || []).map(a => ({ ...a, student_id: s.id }))] }));
+  const want = C.schoolView([{ id: T1, name: 'Alpha', students: studs.slice(0, 5) }, { id: T2, name: 'Beta', students: studs.slice(5) }], CONTENT);
+  const got = (await as(db, M, 'select ait_school($1, $2) as s', [A.length, B.length]))[0].s;
+  assert.deepEqual(got.rows.map(r => ({ ...r, id: undefined })), want.rows.map(r => ({ ...r, id: undefined })));
+  assert.equal(got.students, 8); assert.equal(got.active, want.active); assert.deepEqual(got.weak, want.weak);
+  assert.equal(got.rows[0].growth.diag.n, 2);
+  await assert.rejects(as(db, T1, 'select ait_school()'));
+  await assert.rejects(as(db, T1, 'select ait_growth_of($1, 20, 20)', [T2]));
+  // ата-ана
+  const code = (await db.query('select parent_code from profiles where id = $1', [S[2]])).rows[0].parent_code;
+  assert.ok(code);
+  assert.equal((await as(db, P, 'select link_parent($1) as n', [code]))[0].n, 'S2');
+  const kids = (await as(db, P, 'select ait_children() as k'))[0].k;
+  assert.deepEqual(kids, [{ id: S[2], name: 'S2' }]);
+  const ch = (await as(db, P, 'select ait_child($1) as c', [S[2]]))[0].c;
+  assert.equal(ch.name, 'S2'); assert.ok(ch.skills);
+  await assert.rejects(as(db, P, 'select ait_child($1)', [S[3]]));
+  await assert.rejects(as(db, P2, 'select ait_child($1)', [S[2]]));
+  await assert.rejects(as(db, T1, 'select ait_child($1)', [S[2]]));
+  assert.deepEqual((await as(db, P2, 'select ait_children() as k'))[0].k, []);
+});
