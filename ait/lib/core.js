@@ -180,7 +180,7 @@ export function replay(attempts = [], opens = [], content) {
   const openById = Object.fromEntries(content.open.map(o => [o.id, o]));
   const ev = [
     ...attempts.map(a => ({ t: +new Date(a.created_at), f: () => byId[a.task_id] && applyClosed(state, byId[a.task_id], !!a.correct, +new Date(a.created_at)) })),
-    ...opens.map(o => ({ t: +new Date(o.created_at), f: () => openById[o.task_id] && applyOpen(state, openById[o.task_id], fractionOf(o, openById[o.task_id]), +new Date(o.created_at)) })),
+    ...opens.filter(o => o.revision_of == null).map(o => ({ t: +new Date(o.created_at), f: () => openById[o.task_id] && applyOpen(state, openById[o.task_id], fractionOf(o, openById[o.task_id]), +new Date(o.created_at)) })),
   ].sort((a, b) => a.t - b.t);
   ev.forEach(e => e.f());
   return state;
@@ -442,7 +442,7 @@ export function weekReport(state, { opens = [], rounds = [], now = Date.now(), c
   const days = state.days.filter(d => +new Date(d + 'T00:00:00Z') >= since - DAY).length;
   const week = state.week || { n: 0, ok: 0 };
   const openMap = Object.fromEntries((content?.open || []).map(o => [o.id, o]));
-  const ow = opens.filter(o => +new Date(o.created_at) >= since && openMap[o.task_id]);
+  const ow = opens.filter(o => o.revision_of == null && +new Date(o.created_at) >= since && openMap[o.task_id]);
   const openAvg = ow.length ? Math.round(100 * ow.reduce((a, o) => a + fractionOf(o, openMap[o.task_id]), 0) / ow.length) : null;
   const focus = SKILLS.filter(s => !MODULES.find(m => m.id === s.module)?.draft && unlocked(state, s.id) && state.skills[s.id].p < 0.85)
     .sort((a, b) => state.skills[a.id].p - state.skills[b.id].p || a.id.localeCompare(b.id)).slice(0, 3).map(s => s.id);
@@ -557,4 +557,46 @@ export function mockResult(items, answers = {}) {
     modules: Object.fromEntries(Object.entries(mods).map(([m, v]) => [m, Math.round(100 * v.ok / v.n)])),
     wrong: items.filter(t => !(answers[t.id] !== undefined && scoreClosed(t, answers[t.id]))).map(t => t.id),
   };
+}
+
+/* ---------------- Сыныптың өсімі (ait_class_growth-пен бірдей) ---------------- */
+// Диагностика: A формасының әр тапсырмасына алғашқы жауап, B формасына соңғы жауап; екі форманы толық тапсырғандар ғана.
+// Сынақ тест: екі және одан көп тесті барлар, алғашқысы мен соңғысы. Модуль бойынша: модуль ішіндегі пайыздың орташасы.
+export function classGrowth(students, content) {
+  const size = { A: diagItems(content, 'A').length, B: diagItems(content, 'B').length };
+  const avg = xs => Math.round(xs.reduce((a, b) => a + b, 0) / xs.length);
+  const pct = xs => 100 * xs.filter(x => x.correct).length / xs.length;
+  const mod = a => a.skill ? a.skill.split('.')[0] : SKILL[(content.diag || []).find(t => t.id === a.task_id)?.skill]?.module;
+  const pick = (atts, form, last) => {
+    const xs = atts.filter(a => isDiag(a.task_id) && formOf(a.task_id) === form)
+      .sort((a, b) => (+new Date(a.created_at) - +new Date(b.created_at)) * (last ? -1 : 1));
+    const seen = new Map();
+    for (const a of xs) if (!seen.has(a.task_id)) seen.set(a.task_id, a);
+    return [...seen.values()];
+  };
+  const out = {};
+  const pairs = students.map(s => [pick(s.attempts || [], 'A', false), pick(s.attempts || [], 'B', true)])
+    .filter(([a, b]) => a.length >= size.A && b.length >= size.B);
+  if (pairs.length) {
+    const modules = {};
+    const ms = [...new Set(pairs.flatMap(([a, b]) => [...a, ...b].map(mod)))].filter(Boolean).sort();
+    for (const m of ms) {
+      const bs = pairs.map(([a]) => a.filter(x => mod(x) === m)).filter(x => x.length).map(pct);
+      const as = pairs.map(([, b]) => b.filter(x => mod(x) === m)).filter(x => x.length).map(pct);
+      if (bs.length && as.length) modules[m] = { before: avg(bs), after: avg(as) };
+    }
+    out.diag = { n: pairs.length, before: avg(pairs.map(([a]) => pct(a))), after: avg(pairs.map(([, b]) => pct(b))), modules };
+  }
+  const mp = students.map(s => (s.mocks || []).slice().sort((a, b) => +new Date(a.created_at) - +new Date(b.created_at)))
+    .filter(xs => xs.length >= 2).map(xs => [xs[0], xs[xs.length - 1]]);
+  if (mp.length) {
+    const modules = {};
+    const ks = [...new Set(mp.flatMap(([f]) => Object.keys(f.modules || {})))].sort();
+    for (const k of ks) {
+      const ps = mp.filter(([f, l]) => f.modules?.[k] != null && l.modules?.[k] != null);
+      if (ps.length) modules[k] = { before: avg(ps.map(([f]) => +f.modules[k])), after: avg(ps.map(([, l]) => +l.modules[k])) };
+    }
+    out.mock = { n: mp.length, before: avg(mp.map(([f]) => 100 * f.ok / f.n)), after: avg(mp.map(([, l]) => 100 * l.ok / l.n)), modules };
+  }
+  return out;
 }

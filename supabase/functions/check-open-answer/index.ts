@@ -100,6 +100,16 @@ Deno.serve(async (req) => {
   const text = String(body.text || "").slice(0, 4000);
   if (words(text) < 5) return json({ error: lang === "ru" ? "Ответ слишком короткий" : "Жауап тым қысқа" }, 400);
 
+  // Доработка: тек өз жауабы, сол тапсырма, бір рет қана
+  let revisionOf: number | null = null;
+  if (body.revision_of != null) {
+    revisionOf = Number(body.revision_of);
+    const { data: prev } = await admin.from("ait_open").select("id, task_id, revision_of").eq("id", revisionOf).eq("student_id", me.id).maybeSingle();
+    if (!prev || prev.task_id !== task.id || prev.revision_of != null) return json({ error: lang === "ru" ? "Нельзя доработать этот ответ" : "Бұл жауапты жақсартуға болмайды" }, 400);
+    const { count: done } = await admin.from("ait_open").select("id", { count: "exact", head: true }).eq("revision_of", revisionOf);
+    if ((done || 0) > 0) return json({ error: lang === "ru" ? "Этот ответ уже доработан" : "Бұл жауап жақсартылып қойған" }, 409);
+  }
+
   const since = new Date(Date.now() - 86400000).toISOString();
   const { count } = await admin.from("ait_open").select("id", { count: "exact", head: true }).eq("student_id", me.id).gte("created_at", since);
   if ((count || 0) >= DAILY_LIMIT) return json({ error: lang === "ru" ? `Дневной лимит ${DAILY_LIMIT} ответов` : `Бүгінгі шек ${DAILY_LIMIT} жауап` }, 429);
@@ -136,7 +146,7 @@ Deno.serve(async (req) => {
 
   const { data: row, error } = await admin.from("ait_open").insert({
     student_id: me.id, task_id: task.id, lang, text, result, scores, confidence: result.confidence,
-    skills: task.skills, max_total: result.max,
+    skills: task.skills, max_total: result.max, revision_of: revisionOf,
     review_status: result.confidence === "low" || Math.random() < REVIEW_SAMPLE ? "needs_review" : "auto",
     model: msg.model, input_tokens: msg.usage?.input_tokens, output_tokens: msg.usage?.output_tokens,
   }).select().single();

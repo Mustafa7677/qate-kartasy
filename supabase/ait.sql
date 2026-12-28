@@ -94,6 +94,9 @@ do $$ begin
 exception when duplicate_object then null; end $$;
 alter table public.ait_open add column if not exists skills text[] not null default '{}';
 alter table public.ait_open add column if not exists max_total int not null default 1;
+-- Доработка: оқушы бір жауапты кері байланыс бойынша бір рет жақсарта алады
+alter table public.ait_open add column if not exists revision_of bigint references public.ait_open(id) on delete set null;
+create unique index if not exists ait_open_one_revision on public.ait_open(revision_of) where revision_of is not null;
 
 -- Дағдылар тізімі (core.js SKILLS-пен бірдей; тест тексереді)
 create table if not exists public.ait_skills_meta (id text primary key, module text not null);
@@ -216,7 +219,10 @@ create trigger ait_attempt_apply after insert on public.ait_attempts for each ro
 
 create or replace function public.ait_open_trg() returns trigger language plpgsql security definer set search_path = public as $$
 begin
-  perform public.ait_apply_open(new.student_id, new.skills, public.ait_open_fraction(new), new.created_at);
+  -- Кері байланыстан кейінгі доработка шеберлікке қосылмайды: ол көмекпен жазылған
+  if new.revision_of is null then
+    perform public.ait_apply_open(new.student_id, new.skills, public.ait_open_fraction(new), new.created_at);
+  end if;
   return new;
 end $$;
 drop trigger if exists ait_open_apply on public.ait_open;
@@ -232,7 +238,7 @@ begin
       from public.ait_attempts a where a.student_id = sid
     union all
     select 1, o.id, o.created_at, null, null, null, o.skills, public.ait_open_fraction(o)
-      from public.ait_open o where o.student_id = sid
+      from public.ait_open o where o.student_id = sid and o.revision_of is null
     order by 3, 1, 2
   loop
     if e.kind = 0 then perform public.ait_apply_closed(sid, e.skill, e.correct, e.guess, e.created_at);
@@ -326,8 +332,10 @@ begin
     'total', (select count(*) from public.ait_open o join public.profiles p on p.id = o.student_id
               where p.curator_id = auth.uid() and o.review_status = 'needs_review'),
     'rows', coalesce((select jsonb_agg(to_jsonb(x)) from (
-              select o.id, o.task_id, o.text, o.scores, o.confidence, o.created_at, p.display_name as name
+              select o.id, o.task_id, o.text, o.scores, o.confidence, o.created_at, p.display_name as name,
+                     o.revision_of, prev.text as prev_text, prev.scores as prev_scores
               from public.ait_open o join public.profiles p on p.id = o.student_id
+              left join public.ait_open prev on prev.id = o.revision_of
               where p.curator_id = auth.uid() and o.review_status = 'needs_review'
               order by (o.confidence = 'low') desc, o.created_at limit least(greatest(lim, 1), 100)) x), '[]'::jsonb));
 end $$;
@@ -545,3 +553,55 @@ begin
   return public.ait_state3(sid) || jsonb_build_object('name', nm);
 end $$;
 grant execute on function public.ait_me(), public.ait_student(uuid) to authenticated;
+
+-- =====================================================================
+-- 6-нұсқа: доработка (ait_open.revision_of жоғарыда) және сыныптың өсімі
+-- Қайта іске қосуға қауіпсіз.
+-- =====================================================================
+-- Мұғалімге: сынып бойынша кіріс (A) → бақылау (B) диагностикасы және алғашқы → соңғы сынақ тест, модуль бойынша орташа.
+-- A: әр тапсырманың алғашқы жауабы, B: әр тапсырманың соңғы жауабы; форманы толық тапсырғандар ғана (na, nb — форма өлшемі).
+-- core.js classGrowth-пен бірдей.
+create or replace function public.ait_class_growth(na int default 20, nb int default 20) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare me uuid := auth.uid();
+begin
+  if public.my_role() <> 'curator' then raise exception 'Тек мұғалім'; end if;
+  return (
+  with studs as (select id from public.profiles where curator_id = me and role = 'student'),
+  d as (
+    select a.student_id, a.task_id, split_part(a.skill, '.', 1) m, a.correct,
+           substr(a.task_id, 2, 1) f,
+           row_number() over (partition by a.student_id, a.task_id order by a.created_at, a.id) first_rn,
+           row_number() over (partition by a.student_id, a.task_id order by a.created_at desc, a.id desc) last_rn
+    from public.ait_attempts a join studs s on s.id = a.student_id where a.task_id ~ '^d[AB]\.'),
+  da as (select * from d where f = 'A' and first_rn = 1),
+  db as (select * from d where f = 'B' and last_rn = 1),
+  ok as (select student_id from da group by 1 having count(*) >= na
+         intersect select student_id from db group by 1 having count(*) >= nb),
+  ds as (select x.student_id, x.m, avg(case when x.correct then 100.0 else 0 end) bv, null::numeric av from da x join ok using (student_id) group by 1, 2
+         union all
+         select x.student_id, x.m, null, avg(case when x.correct then 100.0 else 0 end) from db x join ok using (student_id) group by 1, 2),
+  mk as (
+    select m.*, row_number() over (partition by m.student_id order by m.created_at, m.id) rn,
+           count(*) over (partition by m.student_id) cnt
+    from public.ait_mock m join studs s on s.id = m.student_id),
+  mpair as (select f.student_id, f.modules fm, l.modules lm, 100.0 * f.ok / f.n fs, 100.0 * l.ok / l.n ls
+            from mk f join mk l on l.student_id = f.student_id and l.rn = l.cnt where f.rn = 1 and f.cnt >= 2),
+  diag as (
+    select (select count(*) from ok) n,
+      (select round(avg(p))::int from (select avg(case when correct then 100.0 else 0 end) p from da join ok using (student_id) group by student_id) q) b,
+      (select round(avg(p))::int from (select avg(case when correct then 100.0 else 0 end) p from db join ok using (student_id) group by student_id) q) a,
+      (select jsonb_object_agg(m, jsonb_build_object('before', round(b1)::int, 'after', round(a1)::int)) from (
+         select m, avg(bv) b1, avg(av) a1 from ds group by m having avg(bv) is not null and avg(av) is not null) z) mods),
+  mock as (
+    select count(*) n, round(avg(fs))::int b, round(avg(ls))::int a,
+      (select jsonb_object_agg(k, jsonb_build_object('before', round(bv)::int, 'after', round(av)::int)) from (
+         select k, avg((fm ->> k)::numeric) bv, avg((lm ->> k)::numeric) av
+         from mpair, jsonb_object_keys(mpair.fm) k where lm ? k group by k) z) mods
+    from mpair)
+  select jsonb_strip_nulls(jsonb_build_object(
+    'diag', (select case when n > 0 then jsonb_build_object('n', n, 'before', b, 'after', a, 'modules', coalesce(mods, '{}'::jsonb)) end from diag),
+    'mock', (select case when n > 0 then jsonb_build_object('n', n, 'before', b, 'after', a, 'modules', coalesce(mods, '{}'::jsonb)) end from mock))));
+end $$;
+revoke all on function public.ait_class_growth(int, int) from public, anon;
+grant execute on function public.ait_class_growth(int, int) to authenticated;

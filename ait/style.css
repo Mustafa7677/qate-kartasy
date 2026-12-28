@@ -41,3 +41,7 @@ button.link{background:none;border:0;padding:0;min-height:0;border-radius:0;colo
 td.good,td.warn{font-weight:700}
 .asg{border-color:var(--c2)}
 .timer{font-variant-numeric:tabular-nums;margin-left:auto;color:var(--c3)}
+/* Сыныптың өсімі: жолақ — соңғы нәтиже, сызық — алғашқы */
+.grow{margin-bottom:12px}
+.bars .t{position:relative}
+.bars .t .mk{position:absolute;top:-2px;bottom:-2px;width:2px;background:var(--c3)}
