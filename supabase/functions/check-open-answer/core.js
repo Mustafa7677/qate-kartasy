@@ -310,13 +310,20 @@ export function taskStats(attempts, { minN = 20 } = {}) {
       return [x.correct ? 1 : 0, rest];
     });
     const disc = pearson(pts.map(v => v[0]), pts.map(v => v[1]));
-    const flags = [];
-    if (n >= minN && p > 0.95) flags.push('easy');
-    if (n >= minN && p < 0.2) flags.push('hard');
-    if (n >= minN && disc !== null && disc < -0.15) flags.push('key'); // теріс ажырату: кілт қате болуы мүмкін
-    return { id, n, p: Math.round(100 * p), disc: disc === null ? null : Math.round(100 * disc) / 100, flags };
-  }).sort((a, b) => b.flags.length - a.flags.length || a.p - b.p);
+    return { id, n, p: Math.round(100 * p), disc: disc === null ? null : Math.round(100 * disc) / 100 };
+  }).map(r => ({ ...r, flags: flagsOf(r, minN) })).sort(byFlags);
 }
+
+// Белгілер: p пайызбен (0–100). Серверден келген жолдарға да қолданылады (ait_bank).
+export function flagsOf(r, minN = 20) {
+  const f = [];
+  if (r.n >= minN && r.p > 95) f.push('easy');
+  if (r.n >= minN && r.p < 20) f.push('hard');
+  if (r.n >= minN && r.disc !== null && r.disc !== undefined && r.disc < -0.15) f.push('key'); // теріс ажырату: кілт қате болуы мүмкін
+  return f;
+}
+const byFlags = (a, b) => b.flags.length - a.flags.length || a.p - b.p;
+export const bankFlags = (rows, { minN = 20 } = {}) => rows.map(r => ({ ...r, flags: flagsOf(r, minN) })).sort(byFlags);
 
 function pearson(x, y) {
   const n = x.length; if (n < 3) return null;
@@ -337,6 +344,32 @@ export function classView(students, content, now = Date.now()) {
     const xs = rows.map(r => r.state.skills[sk.id]).filter(x => x.n > 0);
     const low = xs.filter(x => x.p < 0.5).length;
     return { id: sk.id, low, of: xs.length };
-  }).filter(w => w.of).sort((a, b) => b.low - a.low).slice(0, 5);
+  }).filter(w => w.of).sort((a, b) => b.low - a.low || a.id.localeCompare(b.id)).slice(0, 5);
   return { rows, weak };
+}
+
+/* ---------------- Масштаб: сервердегі күй және беттеп көрсету ---------------- */
+// ait_me() RPC жауабынан күй құру (бүкіл тарихты жүктемей).
+export function stateFromServer(me = {}) {
+  const st = initState();
+  for (const [id, x] of Object.entries(me.skills || {})) {
+    if (!st.skills[id]) continue;
+    Object.assign(st.skills[id], { p: Number(x.p), n: x.n | 0, ok: x.ok | 0, step: x.step | 0, last: Number(x.last) || 0, due: Number(x.due) || 0 });
+  }
+  st.seen = { ...(me.seen || {}) };
+  st.days = [...(me.days || [])];
+  return st;
+}
+
+// ait_class() RPC-мен бірдей пішін: демо режимде және тесттерде қолданылады.
+export function classPage(students, content, { q = '', off = 0, lim = 50, now = Date.now() } = {}) {
+  const cv = classView(students, content, now);
+  const needle = q.trim().toLowerCase();
+  const all = cv.rows.filter(r => !needle || r.name.toLowerCase().includes(needle)).map(r => ({
+    id: r.id, name: r.name, mastered: r.mastered,
+    modules: Object.fromEntries(r.profile.map(m => [m.id, m.score])),
+    last: Math.max(0, ...SKILLS.map(sk => r.state.skills[sk.id].last || 0)) || null,
+    tot: r.profile.reduce((a, m) => a + m.score, 0),
+  })).sort((a, b) => a.tot - b.tot || a.name.localeCompare(b.name));
+  return { total: all.length, rows: all.slice(off, off + lim).map(({ tot, ...r }) => r), weak: cv.weak };
 }

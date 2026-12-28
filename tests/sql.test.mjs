@@ -1,0 +1,219 @@
+// Supabase схемасын PGlite-та (Postgres WASM) тексеру: RLS, серверлік BKT-ның core.js-пен бірдейлігі,
+// мұғалім мен әдіскер RPC-лері және синтетикалық жүктеме.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { PGlite } from '@electric-sql/pglite';
+import * as C from '../ait/lib/core.js';
+import { CONTENT } from '../ait/content/index.js';
+
+const R = new URL('../supabase/', import.meta.url);
+const DAY = 86400000;
+const T0 = Date.parse('2027-01-10T08:00:00Z');
+
+async function makeDb() {
+  const db = new PGlite();
+  await db.exec(`
+    create schema auth; create schema storage;
+    create table auth.users(id uuid primary key, email text, raw_user_meta_data jsonb);
+    create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('test.uid', true), '')::uuid $$;
+    create table storage.buckets(id text primary key, name text, public boolean);
+    create table storage.objects(id serial, bucket_id text, name text);
+    create function storage.foldername(name text) returns text[] language sql as $$ select string_to_array(name, '/') $$;
+    create role authenticated; create role anon;
+    grant usage on schema public to authenticated, anon;
+    -- Supabase әдепкі құқықтары сияқты: жаңа кестелер мен функциялар authenticated-ке ашық
+    alter default privileges in schema public grant all on tables to authenticated, anon;
+    alter default privileges in schema public grant all on sequences to authenticated, anon;
+    alter default privileges in schema public grant all on functions to authenticated, anon;`);
+  const schema = fs.readFileSync(new URL('schema.sql', R), 'utf8')
+    .replace(/create extension[^;]+;/g, '')
+    .replace(/gen_random_bytes\(4\)/g, "decode(md5(random()::text), 'hex')");
+  await db.exec(schema);
+  const ait = fs.readFileSync(new URL('ait.sql', R), 'utf8');
+  await db.exec(ait);
+  await db.exec(ait); // қайта іске қосуға болады
+  return db;
+}
+const uid = i => `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+async function as(db, id, sql, params) {
+  await db.exec(`reset role; select set_config('test.uid', '${id}', false); set role authenticated;`);
+  try { return (await db.query(sql, params)).rows; } finally { await db.exec('reset role'); }
+}
+async function users(db, list) {
+  for (const [id, role, name] of list) await db.query('insert into auth.users values ($1, $2, $3)', [id, id + '@x', { role, display_name: name }]);
+}
+
+// Детерминді синтетикалық сынып
+function rng(seed) { return () => (seed = (seed * 16807) % 2147483647) / 2147483647; }
+function synth(nStud, perStudent, seed = 7) {
+  const r = rng(seed), events = [];
+  for (let s = 0; s < nStud; s++) {
+    const g = 0.3 + 0.6 * r();
+    for (let k = 0; k < perStudent; k++) {
+      const t = CONTENT.tasks[Math.floor(r() * CONTENT.tasks.length)];
+      events.push({ s, kind: 'a', task: t, correct: r() < g, at: T0 + (k * 3 + s % 7) * 3600_000 });
+    }
+    const o = CONTENT.open[s % CONTENT.open.length];
+    const scores = Object.fromEntries(o.rubric.map(c => [c.id, Math.min(c.max, Math.round(c.max * g))]));
+    events.push({ s, kind: 'o', task: o, scores, at: T0 + (perStudent * 3 + 8) * 3600_000 + s * 1000 }); // жауаптар келу ретімен: триггер уақыт ретімен қолданады
+  }
+  return events;
+}
+async function load(db, events, curator) {
+  for (const e of events) {
+    if (e.kind === 'a') await db.query('insert into ait_attempts(student_id, task_id, skill, correct, guess, created_at) values ($1,$2,$3,$4,$5,$6)',
+      [uid(100 + e.s), e.task.id, e.task.skill, e.correct, C.guessOf(e.task), new Date(e.at).toISOString()]);
+    else await db.query('insert into ait_open(student_id, task_id, text, result, scores, skills, max_total, created_at) values ($1,$2,$3,$4,$5,$6,$7,$8)',
+      [uid(100 + e.s), e.task.id, 'x', {}, e.scores, e.task.skills, C.maxOf(e.task), new Date(e.at).toISOString()]);
+  }
+}
+function coreStudents(events, n) {
+  return Array.from({ length: n }, (_, s) => ({
+    id: uid(100 + s), name: 'S' + String(s).padStart(3, '0'),
+    attempts: events.filter(e => e.s === s && e.kind === 'a').map(e => ({ task_id: e.task.id, correct: e.correct, created_at: new Date(e.at).toISOString(), student_id: uid(100 + s) })),
+    opens: events.filter(e => e.s === s && e.kind === 'o').map(e => ({ task_id: e.task.id, scores: e.scores, created_at: new Date(e.at).toISOString() })),
+  }));
+}
+
+test('SQL: дағдылар тізімі core.js-пен бірдей', async () => {
+  const db = await makeDb();
+  const rows = (await db.query('select id, module from ait_skills_meta order by id')).rows;
+  assert.deepEqual(rows, C.SKILLS.map(s => ({ id: s.id, module: s.module })).sort((a, b) => a.id.localeCompare(b.id)));
+});
+
+test('SQL: серверлік BKT core.js replay-мен бірдей, мұғалім түзетуі күйді қайта құрады', async () => {
+  const db = await makeDb();
+  const N = 12, curator = uid(1);
+  await users(db, [[curator, 'curator', 'T'], ...Array.from({ length: N }, (_, s) => [uid(100 + s), 'student', 'S' + String(s).padStart(3, '0')])]);
+  await db.query('update profiles set curator_id = $1 where role = $2', [curator, 'student']);
+  const ev = synth(N, 25);
+  await load(db, ev, curator);
+  const studs = coreStudents(ev, N);
+  for (const st of studs) {
+    const core = C.replay(st.attempts, st.opens, CONTENT);
+    const srv = (await db.query('select skill, p, n, ok, step, due from ait_skill where student_id = $1', [st.id])).rows;
+    for (const r of srv) {
+      const c = core.skills[r.skill];
+      assert.ok(Math.abs(c.p - r.p) < 1e-9, `${st.id} ${r.skill} p ${c.p} vs ${r.p}`);
+      assert.equal(c.n, r.n); assert.equal(c.ok, r.ok); assert.equal(c.step, r.step);
+      assert.equal(c.due, +new Date(r.due), `${r.skill} due`);
+    }
+    assert.equal(srv.length, C.SKILLS.filter(s => core.skills[s.id].n > 0).length);
+  }
+  // ait_me бір оқушыға
+  const me = (await as(db, studs[0].id, 'select ait_me() as m'))[0].m;
+  const st0 = C.stateFromServer(me), core0 = C.replay(studs[0].attempts, studs[0].opens, CONTENT);
+  for (const s of C.SKILLS) assert.ok(Math.abs(st0.skills[s.id].p - core0.skills[s.id].p) < 1e-9);
+  assert.equal(Object.values(me.seen).reduce((a, b) => a + b, 0), studs[0].attempts.length + studs[0].opens.length);
+  // мұғалім балды түзетеді → ait_skill қайта есептеледі
+  const o = (await db.query('select id, task_id from ait_open where student_id = $1', [studs[0].id])).rows[0];
+  const task = CONTENT.open.find(x => x.id === o.task_id);
+  const zero = Object.fromEntries(task.rubric.map(c => [c.id, 0]));
+  await as(db, curator, 'select ait_review($1, false, $2, null)', [o.id, zero]);
+  studs[0].opens[0].teacher_scores = zero;
+  const core1 = C.replay(studs[0].attempts, studs[0].opens, CONTENT);
+  const after = (await db.query('select skill, p from ait_skill where student_id = $1', [studs[0].id])).rows;
+  for (const r of after) assert.ok(Math.abs(core1.skills[r.skill].p - r.p) < 1e-9, 'after review ' + r.skill);
+});
+
+test('SQL: ait_class беттейді, іздейді және core.js classPage-пен сәйкес', async () => {
+  const db = await makeDb();
+  const N = 40, curator = uid(1), other = uid(2);
+  await users(db, [[curator, 'curator', 'T'], [other, 'curator', 'T2'], ...Array.from({ length: N }, (_, s) => [uid(100 + s), 'student', 'S' + String(s).padStart(3, '0')])]);
+  await db.query('update profiles set curator_id = $1 where role = $2', [curator, 'student']);
+  const ev = synth(N, 20, 11);
+  await load(db, ev, curator);
+  const now = T0 + 30 * DAY;
+  const core = C.classPage(coreStudents(ev, N), CONTENT, { lim: 10, now });
+  const srv = (await as(db, curator, "select ait_class('', 0, 10) as c"))[0].c;
+  assert.equal(srv.total, N);
+  assert.equal(srv.rows.length, 10);
+  assert.deepEqual(srv.rows.map(r => r.name), core.rows.map(r => r.name));
+  assert.deepEqual(srv.rows.map(r => r.modules), core.rows.map(r => r.modules));
+  assert.deepEqual(srv.rows.map(r => r.mastered), core.rows.map(r => r.mastered));
+  assert.deepEqual(srv.weak, core.weak);
+  const page2 = (await as(db, curator, "select ait_class('', 10, 10) as c"))[0].c;
+  assert.deepEqual(page2.rows.map(r => r.name), C.classPage(coreStudents(ev, N), CONTENT, { off: 10, lim: 10, now }).rows.map(r => r.name));
+  const found = (await as(db, curator, "select ait_class('S03', 0, 50) as c"))[0].c;
+  assert.equal(found.total, 10);
+  assert.equal((await as(db, other, "select ait_class('', 0, 50) as c"))[0].c.total, 0);
+  await assert.rejects(as(db, uid(100), "select ait_class('', 0, 50)"));
+  const q = (await as(db, curator, 'select ait_queue(30) as q'))[0].q;
+  assert.equal(q.total, 0);
+});
+
+test('SQL: RLS — оқушы, мұғалім және әдіскер тек өзіне тиістіні көреді', async () => {
+  const db = await makeDb();
+  const T = uid(1), M = uid(3), A = uid(100), B = uid(101);
+  await users(db, [[T, 'curator', 'T'], [M, 'student', 'M'], [A, 'student', 'A'], [B, 'student', 'B']]);
+  await db.query("update profiles set role = 'methodist' where id = $1", [M]);
+  await db.query('update profiles set curator_id = $1 where id = $2', [T, A]);
+  await as(db, A, "insert into ait_attempts(student_id, task_id, skill, correct) values ($1, 'ct.claim.1', 'ct.claim', true)", [A]);
+  await assert.rejects(as(db, A, "insert into ait_attempts(student_id, task_id, skill, correct) values ($1, 'ct.claim.1', 'ct.claim', true)", [B]));
+  await assert.rejects(as(db, A, "insert into ait_attempts(student_id, task_id, skill, correct, guess) values ($1, 'ct.claim.1', 'ct.claim', true, 0.9)", [A]));
+  await assert.rejects(as(db, A, "insert into ait_skill(student_id, skill, p) values ($1, 'ct.claim', 0.99)", [A]));
+  await assert.rejects(as(db, A, "insert into ait_open(student_id, task_id, text, result, scores) values ($1, 'ct.open.1', 'x', '{}', '{}')", [A]));
+  await as(db, B, "insert into ait_attempts(student_id, task_id, skill, correct) values ($1, 'qd.ai.1', 'qd.ai', false)", [B]);
+  assert.equal((await as(db, T, 'select count(*)::int c from ait_skill'))[0].c, 1);
+  assert.equal((await as(db, A, 'select count(*)::int c from ait_attempts'))[0].c, 1);
+  assert.equal((await as(db, M, 'select count(*)::int c from ait_attempts'))[0].c, 2);
+  await assert.rejects(as(db, T, 'select * from ait_bank_stats'));
+  await assert.rejects(as(db, T, 'select ait_bank(false)'));
+  await assert.rejects(as(db, A, "select ait_apply_closed($1, 'ct.claim', true, 0.25, now())", [A]));
+});
+
+test('SQL: ait_bank core.js taskStats-пен бірдей нәтиже береді', async () => {
+  const db = await makeDb();
+  const N = 30, M = uid(3);
+  await users(db, [[M, 'student', 'M'], ...Array.from({ length: N }, (_, s) => [uid(100 + s), 'student', 'S' + s])]);
+  await db.query("update profiles set role = 'methodist' where id = $1", [M]);
+  const now = Date.now();
+  const ev = synth(N, 40, 5).filter(e => e.kind === 'a').map(e => ({ ...e, at: now - 5 * DAY + (e.at - T0) / 50 }));
+  await load(db, ev);
+  const srv = C.bankFlags((await as(db, M, 'select ait_bank(true) as b'))[0].b);
+  const core = C.taskStats(ev.map(e => ({ student_id: uid(100 + e.s), task_id: e.task.id, correct: e.correct })));
+  const byId = Object.fromEntries(core.map(r => [r.id, r]));
+  assert.equal(srv.length, core.length);
+  for (const r of srv) {
+    const c = byId[r.id];
+    assert.equal(r.n, c.n, r.id); assert.equal(r.p, c.p, r.id);
+    if (c.disc === null) assert.equal(r.disc, null); else assert.ok(Math.abs(r.disc - c.disc) <= 0.011, `${r.id} disc ${r.disc} vs ${c.disc}`);
+    assert.deepEqual(r.flags, c.flags, r.id);
+  }
+});
+
+test('Жүктеме: 600 оқушы, 36 мыңнан астам жауап — мұғалім беті мен әдіскер статистикасы', async () => {
+  const db = await makeDb();
+  const N = 600, PER = 60, curator = uid(1), M = uid(3);
+  await users(db, [[curator, 'curator', 'T'], [M, 'student', 'M'], ...Array.from({ length: N }, (_, s) => [uid(100 + s), 'student', 'S' + String(s).padStart(4, '0')])]);
+  await db.query("update profiles set role = 'methodist' where id = $1", [M]);
+  await db.query('update profiles set curator_id = $1 where role = $2', [curator, 'student']);
+  const r = rng(3), now = Date.now();
+  const rows = [];
+  for (let s = 0; s < N; s++) for (let k = 0; k < PER; k++) {
+    const t = CONTENT.tasks[Math.floor(r() * CONTENT.tasks.length)];
+    rows.push(`('${uid(100 + s)}','${t.id}','${t.skill}',${r() < 0.6},${C.guessOf(t).toFixed(4)},'${new Date(now - 20 * DAY + (s * PER + k) * 20_000).toISOString()}')`);
+  }
+  let t = performance.now();
+  for (let i = 0; i < rows.length; i += 2000)
+    await db.exec(`insert into ait_attempts(student_id, task_id, skill, correct, guess, created_at) values ${rows.slice(i, i + 2000).join(',')}`);
+  const insertMs = performance.now() - t;
+  t = performance.now();
+  const page = (await as(db, curator, "select ait_class('', 0, 50) as c"))[0].c;
+  const classMs = performance.now() - t;
+  t = performance.now();
+  const me = (await as(db, uid(150), 'select ait_me() as m'))[0].m;
+  const meMs = performance.now() - t;
+  t = performance.now();
+  const bank = (await as(db, M, 'select ait_bank(true) as b'))[0].b;
+  const bankMs = performance.now() - t;
+  console.log(`# load: ${rows.length} attempts inserted in ${Math.round(insertMs)} ms (${Math.round(rows.length / insertMs * 1000)}/s with trigger); ait_class(600 students) ${Math.round(classMs)} ms; ait_me ${Math.round(meMs)} ms; ait_bank refresh ${Math.round(bankMs)} ms`);
+  assert.equal(page.total, N);
+  assert.equal(page.rows.length, 50);
+  assert.equal(Object.keys(me.skills).length > 10, true);
+  assert.equal(bank.length, CONTENT.tasks.length);
+  // PGlite — бір ағынды WASM; нақты Postgres бұдан жылдам. Шек тек қатты баяулауды ұстау үшін.
+  assert.ok(classMs < 5000 && meMs < 1000);
+});
+

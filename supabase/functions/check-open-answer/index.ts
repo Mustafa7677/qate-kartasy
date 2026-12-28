@@ -1,6 +1,7 @@
 // Ойла: ашық жауапты критерийлер бойынша тексеру (Supabase Edge Function, Deno)
 // Құпия (Supabase Dashboard > Edge Functions > Secrets): ANTHROPIC_API_KEY.
-// Қалауыңызша: CLAUDE_MODEL (әдепкі claude-opus-5-6), OPEN_DAILY_LIMIT (әдепкі 10), OPEN_REVIEW_SAMPLE (әдепкі 0.15).
+// Қалауыңызша: CLAUDE_MODEL (әдепкі claude-opus-5-6), OPEN_DAILY_LIMIT (бір оқушыға, әдепкі 10),
+// OPEN_GLOBAL_DAILY_LIMIT (барлық оқушыға тәулігіне, шығынды шектейді, әдепкі 3000; 0 = шексіз), OPEN_REVIEW_SAMPLE (әдепкі 0.15).
 // core.js және open.js — ait/lib/core.js және ait/content/open.js көшірмелері (CI тексереді).
 import Anthropic from "npm:@anthropic-ai/sdk@1.25.0";
 import { jsonSchemaOutputFormat } from "npm:@anthropic-ai/sdk@1.25.0/helpers/json-schema";
@@ -10,6 +11,7 @@ import { OPEN } from "./open.js";
 
 const MODEL = Deno.env.get("CLAUDE_MODEL") || "claude-opus-5-6";
 const DAILY_LIMIT = Number(Deno.env.get("OPEN_DAILY_LIMIT") || 10);
+const GLOBAL_LIMIT = Number(Deno.env.get("OPEN_GLOBAL_DAILY_LIMIT") ?? 3000);
 // AI мен мұғалім келісімін өлшеу үшін жауаптардың бір бөлігі мұғалім кезегіне түседі (сенімділігі төмендері әрқашан).
 const REVIEW_SAMPLE = Math.min(1, Math.max(0, Number(Deno.env.get("OPEN_REVIEW_SAMPLE") ?? 0.15)));
 const cors = {
@@ -20,7 +22,8 @@ const cors = {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...cors, "Content-Type": "application/json" } });
 
-const anthropic = new Anthropic(); // ANTHROPIC_API_KEY ортадан оқылады
+// ANTHROPIC_API_KEY ортадан оқылады. 429/529 болса SDK өзі қайталайды.
+const anthropic = new Anthropic({ maxRetries: 3, timeout: 90_000 });
 const BY_ID: Record<string, any> = Object.fromEntries(OPEN.map((o: any) => [o.id, o]));
 
 function schemaFor(task: any) {
@@ -100,6 +103,10 @@ Deno.serve(async (req) => {
   const since = new Date(Date.now() - 86400000).toISOString();
   const { count } = await admin.from("ait_open").select("id", { count: "exact", head: true }).eq("student_id", me.id).gte("created_at", since);
   if ((count || 0) >= DAILY_LIMIT) return json({ error: lang === "ru" ? `Дневной лимит ${DAILY_LIMIT} ответов` : `Бүгінгі шек ${DAILY_LIMIT} жауап` }, 429);
+  if (GLOBAL_LIMIT > 0) {
+    const { count: all } = await admin.from("ait_open").select("id", { count: "exact", head: true }).gte("created_at", since);
+    if ((all || 0) >= GLOBAL_LIMIT) return json({ error: lang === "ru" ? "Проверка на сегодня временно недоступна, попробуйте завтра" : "Бүгінгі тексеру уақытша қолжетімсіз, ертең қайталаңыз" }, 429);
+  }
 
   const L = (o: any) => tr(o, lang);
   const user_msg = `${task.stim ? "Исходный материал:\n" + L(task.stim) + "\n\n" : ""}Задание:\n${L(task.prompt)}\n\nОтвет ученика (${words(text)} слов):\n<answer>\n${text}\n</answer>`;
@@ -113,7 +120,8 @@ Deno.serve(async (req) => {
       betas: ["server-side-fallback-2026-07-01"],
       fallbacks: "default",
       output_config: { effort: "medium", format: jsonSchemaOutputFormat(schemaFor(task) as any) },
-      system: systemFor(task, lang),
+      // Бір тапсырманың нұсқауы барлық оқушыға бірдей: кэш оқу бағасын азайтады (ұзындығы шектен аз болса, кэш жай қосылмайды)
+      system: [{ type: "text", text: systemFor(task, lang), cache_control: { type: "ephemeral" } }],
       messages: [{ role: "user", content: user_msg }],
     } as any);
   } catch (e) {
@@ -128,6 +136,7 @@ Deno.serve(async (req) => {
 
   const { data: row, error } = await admin.from("ait_open").insert({
     student_id: me.id, task_id: task.id, lang, text, result, scores, confidence: result.confidence,
+    skills: task.skills, max_total: result.max,
     review_status: result.confidence === "low" || Math.random() < REVIEW_SAMPLE ? "needs_review" : "auto",
     model: msg.model, input_tokens: msg.usage?.input_tokens, output_tokens: msg.usage?.output_tokens,
   }).select().single();

@@ -80,3 +80,294 @@ begin
 end $$;
 revoke all on function public.ait_review(bigint, boolean, jsonb, text) from public;
 grant execute on function public.ait_review(bigint, boolean, jsonb, text) to authenticated;
+
+-- ===================== 2-нұсқа: мыңдаған оқушыға дайындық =====================
+-- Дағды күйі серверде есептеледі (ait/lib/core.js-тегі BKT-мен бірдей), мұғалім мен әдіскер
+-- барлық жауапты емес, дайын қорытындыны оқиды. Қайта іске қосуға болады.
+
+create index if not exists profiles_curator on public.profiles(curator_id);
+create index if not exists ait_open_time on public.ait_open(created_at);
+
+alter table public.ait_attempts add column if not exists guess double precision not null default 0.25;
+do $$ begin
+  alter table public.ait_attempts add constraint ait_attempts_guess check (guess between 0.01 and 0.5);
+exception when duplicate_object then null; end $$;
+alter table public.ait_open add column if not exists skills text[] not null default '{}';
+alter table public.ait_open add column if not exists max_total int not null default 1;
+
+-- Дағдылар тізімі (core.js SKILLS-пен бірдей; тест тексереді)
+create table if not exists public.ait_skills_meta (id text primary key, module text not null);
+insert into public.ait_skills_meta(id, module) values
+  ('ct.claim','ct'),('ct.assume','ct'),('ct.fallacy','ct'),('ct.evidence','ct'),('ct.infer','ct'),
+  ('aw.thesis','aw'),('aw.para','aw'),('aw.counter','aw'),('aw.link','aw'),('aw.cite','aw'),
+  ('rc.question','rc'),('rc.source','rc'),('rc.design','rc'),('rc.summary','rc'),
+  ('qd.chart','qd'),('qd.percent','qd'),('qd.stats','qd'),('qd.corr','qd'),('qd.ai','qd'),('qd.safe','qd'),
+  ('cr.ideas','cr'),('cr.constraint','cr'),('cr.user','cr')
+on conflict (id) do update set module = excluded.module;
+alter table public.ait_skills_meta enable row level security;
+drop policy if exists ait_skills_meta_read on public.ait_skills_meta;
+create policy ait_skills_meta_read on public.ait_skills_meta for select using (true);
+
+-- Оқушының әр дағды бойынша күйі: тек триггерлер жазады
+create table if not exists public.ait_skill (
+  student_id uuid not null references public.profiles(id) on delete cascade,
+  skill text not null,
+  p double precision not null default 0.2,
+  n int not null default 0,
+  ok int not null default 0,
+  step int not null default 0,
+  last timestamptz,
+  due timestamptz,
+  primary key (student_id, skill)
+);
+alter table public.ait_skill enable row level security;
+
+-- RLS: функцияны әр жолға емес, сұранысқа бір рет шақыру үшін (select …) ішіне орау
+drop policy if exists ait_attempts_read on public.ait_attempts;
+create policy ait_attempts_read on public.ait_attempts for select using (
+  student_id = (select auth.uid())
+  or student_id in (select id from public.profiles where curator_id = (select auth.uid()))
+  or (select public.my_role()) = 'methodist'
+);
+drop policy if exists ait_attempts_insert on public.ait_attempts;
+create policy ait_attempts_insert on public.ait_attempts for insert with check (
+  student_id = (select auth.uid()) and (select public.my_role()) = 'student'
+);
+drop policy if exists ait_open_read on public.ait_open;
+create policy ait_open_read on public.ait_open for select using (
+  student_id = (select auth.uid())
+  or student_id in (select id from public.profiles where curator_id = (select auth.uid()))
+  or (select public.my_role()) = 'methodist'
+);
+drop policy if exists ait_skill_read on public.ait_skill;
+create policy ait_skill_read on public.ait_skill for select using (
+  student_id = (select auth.uid())
+  or student_id in (select id from public.profiles where curator_id = (select auth.uid()))
+  or (select public.my_role()) = 'methodist'
+);
+
+-- BKT: core.js bkt() функциясымен бірдей (p0 0,2; learn 0,15; slip 0,1)
+create or replace function public.ait_bkt(p double precision, correct boolean, guess double precision)
+returns double precision language sql immutable as $$
+  select least(0.999, greatest(0.001, post + (1 - post) * 0.15)) from (
+    select case when correct then p * 0.9 / (p * 0.9 + (1 - p) * guess)
+                else p * 0.1 / (p * 0.1 + (1 - p) * (1 - guess)) end as post
+  ) x
+$$;
+
+create or replace function public.ait_review_days(step int) returns int language sql immutable as
+$$ select (array[1,3,7,14])[least(greatest(step, 0), 3) + 1] $$;
+
+-- Жабық тапсырма: core.js applyClosed
+create or replace function public.ait_apply_closed(sid uuid, sk text, correct boolean, guess double precision, at timestamptz)
+returns void language plpgsql security definer set search_path = public as $$
+declare s public.ait_skill;
+begin
+  select * into s from public.ait_skill where student_id = sid and skill = sk for update;
+  if not found then
+    s.p := 0.2; s.n := 0; s.ok := 0; s.step := 0;
+  end if;
+  s.p := public.ait_bkt(s.p, correct, guess);
+  s.n := s.n + 1;
+  if correct then s.ok := s.ok + 1; end if;
+  s.step := case when correct then least(3, s.step + case when s.n > 1 then 1 else 0 end) else 0 end;
+  insert into public.ait_skill(student_id, skill, p, n, ok, step, last, due)
+  values (sid, sk, s.p, s.n, s.ok, s.step, at, at + make_interval(days => public.ait_review_days(s.step)))
+  on conflict (student_id, skill) do update set p = excluded.p, n = excluded.n, ok = excluded.ok,
+    step = excluded.step, last = excluded.last, due = excluded.due;
+end $$;
+
+-- Ашық жауап: core.js applyOpen (үлес ≥ 0,6 болса «дұрыс», guess 0,05; step өзгермейді)
+create or replace function public.ait_apply_open(sid uuid, sks text[], frac double precision, at timestamptz)
+returns void language plpgsql security definer set search_path = public as $$
+declare sk text; s public.ait_skill; good boolean := frac >= 0.6;
+begin
+  foreach sk in array sks loop
+    select * into s from public.ait_skill where student_id = sid and skill = sk for update;
+    if not found then s.p := 0.2; s.n := 0; s.ok := 0; s.step := 0; end if;
+    s.p := public.ait_bkt(s.p, good, 0.05);
+    s.n := s.n + 1;
+    if good then s.ok := s.ok + 1; end if;
+    insert into public.ait_skill(student_id, skill, p, n, ok, step, last, due)
+    values (sid, sk, s.p, s.n, s.ok, s.step, at,
+            at + make_interval(days => public.ait_review_days(case when good then least(s.step + 1, 3) else 0 end)))
+    on conflict (student_id, skill) do update set p = excluded.p, n = excluded.n, ok = excluded.ok,
+      last = excluded.last, due = excluded.due;
+  end loop;
+end $$;
+
+-- Ашық жауаптың үлесі: мұғалім баласы AI баласынан басым (core.js fractionOf)
+create or replace function public.ait_open_fraction(o public.ait_open) returns double precision
+language sql immutable as $$
+  select least(1.0, coalesce((select sum(greatest(0, (v)::text::numeric)) from jsonb_each(coalesce(o.teacher_scores, o.scores)) as e(k, v)), 0)
+         / greatest(o.max_total, 1))
+$$;
+
+create or replace function public.ait_attempt_trg() returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  perform public.ait_apply_closed(new.student_id, new.skill, new.correct, new.guess, new.created_at);
+  return new;
+end $$;
+drop trigger if exists ait_attempt_apply on public.ait_attempts;
+create trigger ait_attempt_apply after insert on public.ait_attempts for each row execute function public.ait_attempt_trg();
+
+create or replace function public.ait_open_trg() returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  perform public.ait_apply_open(new.student_id, new.skills, public.ait_open_fraction(new), new.created_at);
+  return new;
+end $$;
+drop trigger if exists ait_open_apply on public.ait_open;
+create trigger ait_open_apply after insert on public.ait_open for each row execute function public.ait_open_trg();
+
+-- Бір оқушының күйін тарихтан қайта құру (мұғалім балды түзеткенде): core.js replay
+create or replace function public.ait_rebuild(sid uuid) returns void language plpgsql security definer set search_path = public as $$
+declare e record;
+begin
+  delete from public.ait_skill where student_id = sid;
+  for e in
+    select 0 as kind, a.id, a.created_at, a.skill, a.correct, a.guess, null::text[] as skills, null::double precision as frac
+      from public.ait_attempts a where a.student_id = sid
+    union all
+    select 1, o.id, o.created_at, null, null, null, o.skills, public.ait_open_fraction(o)
+      from public.ait_open o where o.student_id = sid
+    order by 3, 1, 2
+  loop
+    if e.kind = 0 then perform public.ait_apply_closed(sid, e.skill, e.correct, e.guess, e.created_at);
+    else perform public.ait_apply_open(sid, e.skills, e.frac, e.created_at); end if;
+  end loop;
+end $$;
+
+create or replace function public.ait_open_review_trg() returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if new.teacher_scores is distinct from old.teacher_scores then perform public.ait_rebuild(new.student_id); end if;
+  return new;
+end $$;
+drop trigger if exists ait_open_rebuild on public.ait_open;
+create trigger ait_open_rebuild after update of teacher_scores on public.ait_open for each row execute function public.ait_open_review_trg();
+
+revoke all on function public.ait_apply_closed(uuid, text, boolean, double precision, timestamptz) from public, authenticated, anon;
+revoke all on function public.ait_apply_open(uuid, text[], double precision, timestamptz) from public, authenticated, anon;
+revoke all on function public.ait_rebuild(uuid) from public, authenticated, anon;
+
+-- Бұрын сақталған деректерден күйді бір рет құру (2-нұсқаға көшкенде)
+do $$ declare r record; begin
+  for r in select distinct student_id from (select student_id from public.ait_attempts union select student_id from public.ait_open) x
+           where not exists (select 1 from public.ait_skill s where s.student_id = x.student_id) loop
+    perform public.ait_rebuild(r.student_id);
+  end loop;
+end $$;
+
+-- Оқушыға: өз күйі бір сұраныспен (бүкіл тарих емес)
+create or replace function public.ait_me() returns jsonb language sql stable security definer set search_path = public as $$
+  select jsonb_build_object(
+    'skills', coalesce((select jsonb_object_agg(skill, jsonb_build_object('p', p, 'n', n, 'ok', ok, 'step', step,
+                 'last', floor(extract(epoch from last) * 1000), 'due', floor(extract(epoch from due) * 1000)))
+               from public.ait_skill where student_id = auth.uid()), '{}'::jsonb),
+    'seen', coalesce((select jsonb_object_agg(task_id, c) from (
+               select task_id, count(*) c from public.ait_attempts where student_id = auth.uid() group by task_id
+               union all
+               select task_id, count(*) from public.ait_open where student_id = auth.uid() group by task_id) x), '{}'::jsonb),
+    'days', coalesce((select jsonb_agg(d order by d) from (
+               select distinct to_char(created_at at time zone 'UTC', 'YYYY-MM-DD') d from (
+                 select created_at from public.ait_attempts where student_id = auth.uid() and created_at > now() - interval '120 days'
+                 union all
+                 select created_at from public.ait_open where student_id = auth.uid() and created_at > now() - interval '120 days') t) y), '[]'::jsonb),
+    'opens', coalesce((select jsonb_agg(to_jsonb(o) - 'text' order by o.created_at) from (
+               select * from public.ait_open where student_id = auth.uid() order by created_at desc limit 30) o), '[]'::jsonb)
+  )
+$$;
+
+-- Мұғалімге: сынып беттеп (іздеу, offset, limit), модуль бойынша орташа және сыныптың әлсіз дағдылары
+create or replace function public.ait_class(q text default '', off int default 0, lim int default 50) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare me uuid := auth.uid(); res jsonb;
+begin
+  if public.my_role() <> 'curator' then raise exception 'Тек мұғалім'; end if;
+  lim := least(greatest(lim, 1), 200); off := greatest(off, 0);
+  with studs as (
+    select id, display_name from public.profiles
+    where curator_id = me and (q = '' or display_name ilike '%' || replace(replace(q, '%', ''), '_', '') || '%')
+  ), grid as (
+    select s.id, m.id as skill, m.module, coalesce(k.p, 0.2) p, coalesce(k.n, 0) n, k.last
+    from studs s cross join public.ait_skills_meta m
+    left join public.ait_skill k on k.student_id = s.id and k.skill = m.id
+  ), per as (
+    select g.id, jsonb_object_agg(module, sc) modules, sum(sc) tot from (
+      select id, module, round((100 * avg(p))::numeric)::int sc from grid group by id, module) g group by g.id
+  ), agg as (
+    select s.id, s.display_name, p.modules, p.tot,
+      (select count(*) from grid g where g.id = s.id and g.p >= 0.85) mastered,
+      (select max(last) from grid g where g.id = s.id) last
+    from studs s join per p on p.id = s.id
+  )
+  select jsonb_build_object(
+    'total', (select count(*) from studs),
+    'rows', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'name', display_name, 'modules', modules, 'mastered', mastered,
+               'last', floor(extract(epoch from last) * 1000)) order by tot, display_name)
+             from (select * from agg order by tot, display_name offset off limit lim) z), '[]'::jsonb),
+    'weak', coalesce((select jsonb_agg(jsonb_build_object('id', skill, 'low', low, 'of', ofn) order by low desc, skill) from (
+               select k.skill, count(*) filter (where k.p < 0.5) low, count(*) ofn
+               from public.ait_skill k join public.profiles pr on pr.id = k.student_id
+               where pr.curator_id = me and k.n > 0 group by k.skill order by low desc, k.skill limit 5) w), '[]'::jsonb)
+  ) into res;
+  return res;
+end $$;
+
+-- Мұғалімге: тексеру кезегі (бірінші сенімділігі төмендері) және соңғы тексерілгендер
+create or replace function public.ait_queue(lim int default 30) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if public.my_role() <> 'curator' then raise exception 'Тек мұғалім'; end if;
+  return jsonb_build_object(
+    'total', (select count(*) from public.ait_open o join public.profiles p on p.id = o.student_id
+              where p.curator_id = auth.uid() and o.review_status = 'needs_review'),
+    'rows', coalesce((select jsonb_agg(to_jsonb(x)) from (
+              select o.id, o.task_id, o.text, o.scores, o.confidence, o.created_at, p.display_name as name
+              from public.ait_open o join public.profiles p on p.id = o.student_id
+              where p.curator_id = auth.uid() and o.review_status = 'needs_review'
+              order by (o.confidence = 'low') desc, o.created_at limit least(greatest(lim, 1), 100)) x), '[]'::jsonb));
+end $$;
+
+create or replace function public.ait_reviewed(lim int default 500) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if public.my_role() not in ('curator', 'methodist') then raise exception 'Тек мұғалім немесе әдіскер'; end if;
+  return coalesce((select jsonb_agg(to_jsonb(x)) from (
+    select o.task_id, o.scores, o.teacher_scores, o.review_status
+    from public.ait_open o join public.profiles p on p.id = o.student_id
+    where o.review_status in ('confirmed', 'corrected')
+      and (public.my_role() = 'methodist' or p.curator_id = auth.uid())
+    order by o.reviewed_at desc nulls last limit least(greatest(lim, 1), 2000)) x), '[]'::jsonb);
+end $$;
+
+-- Әдіскерге: тапсырма банкінің сапасы, соңғы 180 күн бойынша (core.js taskStats-пен бірдей формула)
+drop materialized view if exists public.ait_bank_stats;
+create materialized view public.ait_bank_stats as
+  with recent as (
+    select student_id, task_id, correct from public.ait_attempts where created_at > now() - interval '180 days'
+  ), acc as (
+    select student_id, count(*) filter (where correct) ok, count(*) n from recent group by student_id
+  )
+  select r.task_id as id, count(*)::int as n,
+         round(100.0 * avg(case when r.correct then 1 else 0 end))::int as p,
+         round(corr(case when r.correct then 1 else 0 end,
+                    case when a.n > 1 then (a.ok - case when r.correct then 1 else 0 end)::double precision / (a.n - 1) else 0.5 end)::numeric, 2)::double precision as disc,
+         now() as computed_at
+  from recent r join acc a using (student_id) group by r.task_id;
+create unique index if not exists ait_bank_stats_id on public.ait_bank_stats(id);
+revoke all on public.ait_bank_stats from public, anon, authenticated;
+
+create or replace function public.ait_bank(refresh boolean default false) returns jsonb
+language plpgsql security definer set search_path = public as $$
+begin
+  if public.my_role() <> 'methodist' then raise exception 'Тек әдіскер'; end if;
+  if refresh then refresh materialized view concurrently public.ait_bank_stats; end if;
+  return coalesce((select jsonb_agg(to_jsonb(s)) from public.ait_bank_stats s), '[]'::jsonb);
+end $$;
+
+revoke all on function public.ait_me() from public, anon;
+revoke all on function public.ait_class(text, int, int) from public, anon;
+revoke all on function public.ait_queue(int) from public, anon;
+revoke all on function public.ait_reviewed(int) from public, anon;
+revoke all on function public.ait_bank(boolean) from public, anon;
+grant execute on function public.ait_me(), public.ait_class(text, int, int), public.ait_queue(int), public.ait_reviewed(int), public.ait_bank(boolean) to authenticated;
