@@ -426,10 +426,22 @@ test('SQL: «кімге жазу» тізімі core.js attention-пен бір�
   const created = new Date(now - 3 * 24 * H).toISOString();
   const aid = (await as(db, T, 'insert into ait_assign(curator_id, title, skills, due, created_at) values ($1, $2, $3, $4, $5) returning id', [T, 'Болжам', ['ct.assume'], due, created]))[0].id;
   await as(db, T, 'insert into ait_assign(curator_id, title, skills, due, created_at) values ($1, $2, $3, $4, $5)', [T, 'Кейін', ['qd.corr'], new Date(now + 20 * 24 * H).toISOString().slice(0, 10), created]);
+  // жеке тапсырма: S0-ге ғана (басқа мұғалімнің оқушысына беруге болмайды)
+  const due2 = new Date(now + 2 * 24 * H).toISOString().slice(0, 10);
+  const pid = (await as(db, T, 'insert into ait_assign(curator_id, title, skills, due, created_at, student_id) values ($1, $2, $3, $4, $5, $6) returning id', [T, 'Жеке', ['qd.stats'], due2, created, S[0]]))[0].id;
+  await db.query("insert into auth.users values ($1, 'z@x', $2)", [uid(99), { role: 'student', display_name: 'Z' }]);
+  await assert.rejects(as(db, T, 'insert into ait_assign(curator_id, title, skills, due, student_id) values ($1, $2, $3, $4, $5)', [T, 'X', ['qd.stats'], due2, uid(99)]));
+  assert.equal((await as(db, S[0], 'select count(*)::int c from ait_assign where id = $1', [pid]))[0].c, 1);
+  assert.equal((await as(db, S[1], 'select count(*)::int c from ait_assign where id = $1', [pid]))[0].c, 0);
+  assert.equal((await as(db, S[1], 'select ait_me() as m'))[0].m.assign.length, 2);   // сыныптың екі тапсырмасы
+  assert.equal((await as(db, S[0], 'select ait_me() as m'))[0].m.assign.length, 3);   // және жеке тапсырма
+  assert.deepEqual((await as(db, T, 'select ait_assign_progress($1) as p', [pid]))[0].p.rows.map(r => r.id), [S[0]]);
   const got = (await as(db, T, 'select ait_attention(7) as a'))[0].a;
   const studs = S.map((id, i) => ({ id, name: 'S' + i, attempts: plan[i].map(([tk, t, ok]) => ({ task_id: tk.id, skill: tk.skill, correct: ok, created_at: new Date(t).toISOString() })) }));
-  const want = C.attention(studs, [{ id: aid, title: 'Болжам', skills: ['ct.assume'], due, created_at: created }], CONTENT, { now: Date.now() });
-  assert.equal(want.total, 5);
+  const want = C.attention(studs, [{ id: aid, title: 'Болжам', skills: ['ct.assume'], due, created_at: created },
+    { id: pid, title: 'Жеке', skills: ['qd.stats'], due: due2, created_at: created, student_id: S[0] }], CONTENT, { now: Date.now() });
+  assert.equal(want.total, 6);
+  assert.equal(want.rows.find(r => r.id === S[0]).reasons[0].title, 'Жеке');
   assert.deepEqual(got, want);
   assert.deepEqual((await as(db, T2, 'select ait_attention(7) as a'))[0].a, { total: 0, rows: [] });
   await assert.rejects(as(db, S[0], 'select ait_attention(7)'));

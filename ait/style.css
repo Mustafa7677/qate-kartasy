@@ -54,3 +54,12 @@ td.good,td.warn{font-weight:700}
 .tour-hl{outline:3px solid var(--c3);outline-offset:4px}
 .t.goal{height:10px;border-radius:6px;background:var(--bg);overflow:hidden;margin:6px 0}.t.goal .f{height:100%;background:var(--c2)}
 main{padding-bottom:180px}
+/* Басып шығару: тек мазмұн, ақ фонда */
+@media print {
+  .noprint, nav.tabs, .who, header, .tourbar, .demo, footer, button { display: none !important; }
+  body, main, .panel { background: #fff !important; color: #000 !important; }
+  .panel { border: 1px solid #999 !important; break-inside: avoid; box-shadow: none !important; }
+  .stats>div { background: #f2f2f2 !important; } .stats b, h1, h2, h3, .kicker { color: #000 !important; }
+  .bars .t { background: #e6e6e6 !important; } .note { color: #333 !important; }
+  main { padding-bottom: 0 !important; }
+}

@@ -507,7 +507,7 @@ export function assignSession(state, content, a, counts = {}) {
   return items;
 }
 export function assignClass(students, a, content) {
-  const rows = students.map(s => ({ id: s.id, name: s.name, counts: assignCounts(s.attempts, a, content) }))
+  const rows = students.filter(s => !a.student_id || s.id === a.student_id).map(s => ({ id: s.id, name: s.name, counts: assignCounts(s.attempts, a, content) }))
     .sort((x, y) => x.name.localeCompare(y.name));
   return { total: rows.length, rows };
 }
@@ -651,11 +651,11 @@ export function attention(students, assigns, content, { now = Date.now(), lim = 
       const days = last ? Math.floor((now - last) / DAY) : null;
       reasons.push({ kind: 'idle', days }); score += 100 + (days || 0);
     }
-    for (const a of near) {
+    for (const a of near.filter(a => !a.student_id || a.student_id === s.id)) {
       const p = assignProgress(a, assignCounts(s.attempts || [], a, content));
       const done = p.per.reduce((x, q) => x + q.n, 0), need = p.per.length * ASSIGN_N;
-      if (done < need) { reasons.push({ kind: 'assign', id: a.id, title: a.title, due: a.due, done, need }); score += 50; }
-      break; // ең жақын тапсырма ғана
+      // аяқталмаған ең жақын тапсырма ғана
+      if (done < need) { reasons.push({ kind: 'assign', id: a.id, title: a.title, due: a.due, done, need }); score += 50; break; }
     }
     const stuck = SKILLS.filter(k => !MODULES.find(m => m.id === k.module)?.draft)
       .filter(k => st.skills[k.id].n >= ATTN.stuckN && st.skills[k.id].p < ATTN.stuckP)
@@ -700,4 +700,12 @@ export function copyScore(text, task) {
   let hit = 0;
   for (const g of mine) if (src.has(g)) hit++;
   return Math.round(100 * hit / mine.size) / 100;
+}
+
+/* ---------------- Excel-ге шығару (CSV) ---------------- */
+// Excel орыс/қазақ локалінде ';' бөлгішін күтеді; BOM кириллицаны дұрыс ашады.
+export function toCSV(rows) {
+  // =, +, -, @ деп басталған мәтін Excel-де формула болып кетпеуі үшін (сандар өзгермейді)
+  const cell = v => { let x = v == null ? '' : String(v); if (typeof v === 'string' && /^[=+\-@\t\r]/.test(x)) x = "'" + x; return /[;"\n\r]/.test(x) ? '"' + x.replace(/"/g, '""') + '"' : x; };
+  return '\uFEFF' + rows.map(r => r.map(cell).join(';')).join('\r\n') + '\r\n';
 }

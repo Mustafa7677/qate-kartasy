@@ -5,7 +5,7 @@ import {
   aiAgreement, reviewQueue, taskStats, classPage, stateFromServer, bankFlags, guessOf,
   isDiag, diagItems, diagRounds, diagNext, diagGrowth, weekReport, reportText,
   assignProgress, assignCounts, assignSession, assignClass, wrongTasks, ASSIGN_N,
-  MOCK, mockItems, mockResult, classGrowth, schoolView, attention, attentionText, copyScore, COPY_FLAG,
+  MOCK, mockItems, mockResult, classGrowth, schoolView, attention, attentionText, copyScore, COPY_FLAG, toCSV,
 } from './lib/core.js';
 import { CONTENT } from './content/index.js';
 import { UI } from './i18n.js';
@@ -52,7 +52,7 @@ async function makeReal() {
     async saveMock(me, r) { must(await sb.from('ait_mock').insert({ student_id: me.id, n: r.n, ok: r.ok, seconds: r.seconds, modules: r.modules })); },
     // Мұғалімнің тапсырмалары
     async assignList() { return must(await sb.from('ait_assign').select('*').order('due', { ascending: false }).limit(50)); },
-    async assignCreate(me, a) { must(await sb.from('ait_assign').insert({ curator_id: me.id, title: a.title, skills: a.skills, due: a.due })); },
+    async assignCreate(me, a) { must(await sb.from('ait_assign').insert({ curator_id: me.id, title: a.title, skills: a.skills, due: a.due, student_id: a.student_id || null })); },
     async assignProgress(id) { return must(await sb.rpc('ait_assign_progress', { aid: id })); },
     // Мұғалім: өз оқушысының карточкасы
     async student(id) {
@@ -191,7 +191,7 @@ function makeDemo() {
     async mine() {
       const d = load();
       const today = new Date().toISOString().slice(0, 10);
-      const assign = loadA().filter(a => a.due >= new Date(Date.now() - 7 * DAY).toISOString().slice(0, 10) || a.due >= today)
+      const assign = loadA().filter(a => (!a.student_id || a.student_id === 'me') && (a.due >= new Date(Date.now() - 7 * DAY).toISOString().slice(0, 10) || a.due >= today))
         .map(a => ({ ...a, counts: assignCounts(d.attempts, a, CONTENT) }));
       return { state: stateOf(d.attempts, d.opens), opens: d.opens.slice(), diag: d.attempts.filter(a => isDiag(a.task_id)), assign, wrong: wrongTasks(d.attempts), mocks: loadM() };
     },
@@ -670,7 +670,25 @@ VIEWS.profile = async view => {
 const PAGE = 50;
 let kq = '', koff = 0;
 const attentionPanel = at => `<section class="panel" data-role="attention"><h2>${t('attnTitle')}</h2>${at.rows.length ? `<p class="note">${t('attnNote')}${at.total > at.rows.length ? ` · ${t('shownFirst')} ${at.rows.length} ${t('of')} ${at.total}` : ''}</p>
-  ${at.rows.map((r, i) => `<div class="hrow attn"><button class="link" data-sid="${esc(r.id)}">${esc(r.name)}</button><span>${r.reasons.map(x => `<span class="tag ${x.kind === 'idle' ? 'r' : x.kind === 'assign' ? 'y' : ''}">${x.kind === 'idle' ? (x.days == null ? t('attnNew') : `${x.days} ${t('attnDays')}`) : x.kind === 'assign' ? `${esc(x.title)} ${x.done}/${x.need}` : esc(L(SKILL[x.skill].name))}</span>`).join(' ')}</span><button class="ghost sm" data-msg="${i}">${t('attnCopy')}</button></div>`).join('')}` : `<p class="note">${t('attnEmpty')}</p>`}</section>`;
+  ${at.rows.map((r, i) => `<div class="hrow attn"><button class="link" data-sid="${esc(r.id)}">${esc(r.name)}</button><span>${r.reasons.map(x => `<span class="tag ${x.kind === 'idle' ? 'r' : x.kind === 'assign' ? 'y' : ''}">${x.kind === 'idle' ? (x.days == null ? t('attnNew') : `${x.days} ${t('attnDays')}`) : x.kind === 'assign' ? `${esc(x.title)} ${x.done}/${x.need}` : esc(L(SKILL[x.skill].name))}</span>`).join(' ')}</span><span class="row" style="margin:0">${r.reasons.some(x => x.kind === 'stuck') ? `<button class="ghost sm" data-give="${i}">${t('attnGive')}</button>` : ''}<button class="ghost sm" data-msg="${i}">${t('attnCopy')}</button></span></div>`).join('')}` : `<p class="note">${t('attnEmpty')}</p>`}</section>`;
+// Файлды жүктеу (Excel ашады)
+function download(name, text) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type: 'text/csv;charset=utf-8' }));
+  a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+const stamp = () => new Date().toISOString().slice(0, 10);
+async function exportClass() {
+  const mods = MODULES.filter(m => !m.draft), rows = [];
+  for (let off = 0; ; off += 200) {
+    const k = await api.klass('', off, 200);
+    rows.push(...k.rows);
+    if (rows.length >= k.total || !k.rows.length) break;
+  }
+  download(`oila-class-${stamp()}.csv`, toCSV([[t('student'), ...mods.map(m => L(m.name)), t('masteredN'), t('lastActive')],
+    ...rows.map(r => [r.name, ...mods.map(m => r.modules[m.id] ?? ''), r.mastered, r.last ? new Date(r.last).toISOString().slice(0, 10) : ''])]));
+}
 let gCache = null;
 const growthCached = async () => {
   if (gCache && Date.now() - gCache.at < 60000) return gCache.g;
@@ -688,7 +706,7 @@ VIEWS.klass = async view => {
   const mods = MODULES.filter(m => !m.draft);
   const now = Date.now();
   const idle = r => r.last ? Math.floor((now - r.last) / DAY) : null;
-  view.innerHTML = `${!DEMO && me.join_code ? `<p class="note">${t('yourCode')}: <b>${esc(me.join_code)}</b></p>` : ''}
+  view.innerHTML = `<div class="row noprint">${!DEMO && me.join_code ? `<p class="note" style="margin:0">${t('yourCode')}: <b>${esc(me.join_code)}</b></p>` : ''}<button class="ghost sm" id="xcsv">${t('exportCsv')}</button></div>
     <section class="panel"><h2>${t('weakest')}</h2>${k.weak.length ? `<div class="bars">${k.weak.map(w => `<div class="b"><span>${esc(L(SKILL[w.id].name))}</span><div class="t"><div class="f" style="width:${Math.round(100 * w.low / w.of)}%;background:var(--c4)"></div></div><b>${w.low}/${w.of}</b></div>`).join('')}</div><p class="note">${t('lowOf')}</p>` : `<p class="note">${t('empty')}</p>`}</section>
     ${at ? attentionPanel(at) : ''}
     ${g ? growthPanel(g) : ''}
@@ -700,6 +718,14 @@ VIEWS.klass = async view => {
   let timer;
   $('#ks').oninput = e => { clearTimeout(timer); timer = setTimeout(() => { kq = e.target.value.trim(); koff = 0; VIEWS.klass(view).then(() => { const i = $('#ks'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }); }, 300); };
   view.querySelectorAll('[data-sid]').forEach(b => b.onclick = () => studentCard(view, b.dataset.sid));
+  $('#xcsv').onclick = () => exportClass().catch(e => alert(e.message));
+  view.querySelectorAll('[data-give]').forEach(b => b.onclick = async () => {
+    const r = at.rows[+b.dataset.give], sk = r.reasons.find(x => x.kind === 'stuck').skill;
+    const due = new Date(Date.now() + 3 * DAY).toISOString().slice(0, 10);
+    b.disabled = true;
+    try { await api.assignCreate(me, { title: L(SKILL[sk].name), due, skills: [sk], student_id: r.id }); b.textContent = t('attnGiven'); }
+    catch (e) { b.disabled = false; b.insertAdjacentHTML('afterend', `<span class="err">${esc(e.message)}</span>`); }
+  });
   view.querySelectorAll('[data-msg]').forEach(b => b.onclick = async () => {
     const txt = attentionText(at.rows[+b.dataset.msg], lang);
     try { await navigator.clipboard.writeText(txt); b.textContent = t('copied'); } catch { b.insertAdjacentHTML('afterend', `<p class="rtext">${esc(txt)}</p>`); b.remove(); }
@@ -712,13 +738,14 @@ async function studentCard(view, id, { load = x => api.student(x), back = () => 
   const s = await load(id);
   const rounds = diagRounds(s.diag, CONTENT);
   const rp = reportPanel(s.state, s.opens, rounds, s.name);
-  view.innerHTML = `${back ? `<button class="ghost sm" id="bk">${t('backToClass')}</button>` : ''}
+  view.innerHTML = `<div class="row noprint">${back ? `<button class="ghost sm" id="bk">${t('backToClass')}</button>` : ''}<button class="ghost sm" id="pr">${t('print')}</button></div>
     <section class="panel"><p class="kicker">${t('card')}</p><h2>${esc(s.name)}</h2><div class="bars">${profile(s.state).filter(m => !MODULES.find(x => x.id === m.id).draft).map(m => bar(modName(m.id), m.score)).join('')}</div></section>
     <div class="grid2">${rp.html}${diagPanel(rounds)}</div>${mockPanel(s.mocks)}
     <section class="panel"><h2>${t('skills')}</h2><table class="tbl"><tbody>${SKILLS.filter(x => !MODULES.find(m => m.id === x.module).draft).sort((a, b) => s.state.skills[a.id].p - s.state.skills[b.id].p)
       .map(x => `<tr><td>${esc(L(x.name))}</td><td>${s.state.skills[x.id].n}</td><td style="color:${colOf(s.state.skills[x.id].p)}"><b>${pct(s.state.skills[x.id].p)}%</b></td></tr>`).join('')}</tbody></table></section>`;
   wireCopy(view, rp.text);
   if (back) { $('#bk').onclick = back; window.scrollTo(0, 0); }
+  view.querySelector('#pr').onclick = () => window.print();
 }
 
 VIEWS.assign = async view => {
@@ -731,7 +758,7 @@ VIEWS.assign = async view => {
       <p class="note">${t('pickSkills')}</p>
       ${mods.map(m => `<details class="skill"><summary><span>${modName(m.id)}</span></summary>${SKILLS.filter(x => x.module === m.id).map(x => `<label class="opt"><input type="checkbox" name="as" value="${x.id}"> ${esc(L(x.name))}</label>`).join('')}</details>`).join('')}
       <div class="row"><button id="ac">${t('aCreate')}</button></div><p id="am"></p></section>
-    <section class="panel"><h2>${t('assign')}</h2>${list.length ? list.map(a => `<div class="hrow"><span>${fmtDate(Date.parse(a.due + 'T12:00:00Z'))}</span><span><b>${esc(a.title)}</b> · ${a.skills.map(x => esc(L(SKILL[x]?.name || x))).join(', ')}</span><button class="ghost sm" data-ap="${esc(a.id)}">${t('progress')}</button></div><div id="ap-${esc(a.id)}"></div>`).join('') : `<p class="note">${t('noAssign')}</p>`}</section>`;
+    <section class="panel"><h2>${t('assign')}</h2>${list.length ? list.map(a => `<div class="hrow"><span>${fmtDate(Date.parse(a.due + 'T12:00:00Z'))}</span><span><b>${esc(a.title)}</b> · ${a.skills.map(x => esc(L(SKILL[x]?.name || x))).join(', ')}${a.student_id ? ` · <span class="tag">${t('forOne')}</span>` : ''}</span><button class="ghost sm" data-ap="${esc(a.id)}">${t('progress')}</button></div><div id="ap-${esc(a.id)}"></div>`).join('') : `<p class="note">${t('noAssign')}</p>`}</section>`;
   $('#ac').onclick = async () => {
     const title = $('#at').value.trim(), due = $('#ad').value, skills = [...view.querySelectorAll('input[name=as]:checked')].map(x => x.value);
     if (!title || !due || !skills.length || skills.length > 8) { $('#am').className = 'err'; $('#am').textContent = t('pickSkills'); return; }
@@ -798,7 +825,7 @@ VIEWS.school = async view => {
   const sc = await api.school();
   const mods = MODULES.filter(m => !m.draft);
   const g = x => x ? `${x.before}→${x.after} <small class="delta">${x.after - x.before >= 0 ? '+' : ''}${x.after - x.before}</small>` : '—';
-  view.innerHTML = `<section class="panel"><h2>${t('school')}</h2><div class="stats">
+  view.innerHTML = `<div class="row noprint"><button class="ghost sm" id="xcsv">${t('exportCsv')}</button><button class="ghost sm" id="pr">${t('print')}</button></div><section class="panel"><h2>${t('school')}</h2><div class="stats">
       <div><b>${sc.students}</b><span>${t('schoolStudents')}</span></div>
       <div><b>${sc.active}</b><span>${t('schoolActive')}</span></div>
       <div><b>${sc.rows.length}</b><span>${t('schoolClasses')}</span></div></div></section>
@@ -806,6 +833,12 @@ VIEWS.school = async view => {
     <section class="panel scroll" data-role="school"><table class="tbl"><thead><tr><th>${t('curator')}</th><th>${t('schoolStudents')}</th><th>${t('schoolActive')}</th>${mods.map(m => `<th>${modName(m.id)}</th>`).join('')}<th>${t('masteredAvg')}</th><th>${t('growthDiag')}</th><th>${t('growthMock')}</th></tr></thead><tbody>
       ${sc.rows.map(r => `<tr><td><b>${esc(r.name)}</b></td><td>${r.n}</td><td>${r.active}</td>${mods.map(m => `<td style="color:${colOf((r.modules[m.id] ?? 0) / 100)}">${r.modules[m.id] ?? '—'}</td>`).join('')}<td>${r.mastered}</td><td>${g(r.growth?.diag)}</td><td>${g(r.growth?.mock)}</td></tr>`).join('')}</tbody></table>
       <p class="note">${t('schoolNote')}</p></section>`;
+  $('#pr').onclick = () => window.print();
+  $('#xcsv').onclick = () => {
+    const gs = x => x ? `${x.before} → ${x.after}` : '';
+    download(`oila-school-${stamp()}.csv`, toCSV([[t('curator'), t('schoolStudents'), t('schoolActive'), ...mods.map(m => L(m.name)), t('masteredAvg'), t('growthDiag'), t('growthMock')],
+      ...sc.rows.map(r => [r.name, r.n, r.active, ...mods.map(m => r.modules[m.id] ?? ''), r.mastered, gs(r.growth?.diag), gs(r.growth?.mock)])]));
+  };
 };
 
 VIEWS.bank = async (view, refresh = false) => {

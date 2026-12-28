@@ -450,16 +450,20 @@ create table if not exists public.ait_assign (
   created_at timestamptz not null default now()
 );
 create index if not exists ait_assign_curator on public.ait_assign(curator_id, due desc);
+-- 9-нұсқа: тапсырманы бір оқушыға беруге болады (student_id бос болса, бүкіл сыныпқа)
+alter table public.ait_assign add column if not exists student_id uuid references public.profiles(id) on delete cascade;
 alter table public.ait_assign enable row level security;
 
 drop policy if exists ait_assign_read on public.ait_assign;
 create policy ait_assign_read on public.ait_assign for select using (
   curator_id = (select auth.uid())
-  or curator_id = (select p.curator_id from public.profiles p where p.id = (select auth.uid())));
+  or (curator_id = (select p.curator_id from public.profiles p where p.id = (select auth.uid()))
+      and (student_id is null or student_id = (select auth.uid()))));
 drop policy if exists ait_assign_insert on public.ait_assign;
 create policy ait_assign_insert on public.ait_assign for insert with check (
   curator_id = (select auth.uid()) and public.my_role() = 'curator'
-  and skills <@ (select array_agg(id) from public.ait_skills_meta));
+  and skills <@ (select array_agg(id) from public.ait_skills_meta)
+  and (student_id is null or student_id in (select id from public.profiles where curator_id = (select auth.uid()) and role = 'student')));
 drop policy if exists ait_assign_delete on public.ait_assign;
 create policy ait_assign_delete on public.ait_assign for delete using (curator_id = (select auth.uid()));
 revoke update on public.ait_assign from authenticated, anon;
@@ -480,7 +484,7 @@ create or replace function public.ait_state2(sid uuid) returns jsonb language sq
     'assign', coalesce((select jsonb_agg(jsonb_build_object('id', a.id, 'title', a.title, 'skills', to_jsonb(a.skills), 'due', a.due,
                  'created_at', a.created_at, 'counts', public.ait_assign_counts(sid, a)) order by a.due)
                from public.ait_assign a join public.profiles p on p.id = sid and a.curator_id = p.curator_id
-               where a.due >= current_date - 7), '[]'::jsonb),
+               where a.due >= current_date - 7 and (a.student_id is null or a.student_id = sid)), '[]'::jsonb),
     'wrong', coalesce((select jsonb_agg(task_id order by created_at desc) from (
                select * from (select distinct on (task_id) task_id, correct, created_at from public.ait_attempts
                               where student_id = sid and task_id !~ '^d[AB]\.' order by task_id, created_at desc) last
@@ -502,7 +506,7 @@ begin
   if not found then raise exception 'Тапсырма табылмады'; end if;
   return (select jsonb_build_object('total', count(*), 'rows', coalesce(jsonb_agg(r order by r->>'name'), '[]'::jsonb)) from (
     select jsonb_build_object('id', p.id, 'name', p.display_name, 'counts', public.ait_assign_counts(p.id, a)) r
-    from public.profiles p where p.curator_id = auth.uid() and p.role = 'student'
+    from public.profiles p where p.curator_id = auth.uid() and p.role = 'student' and (a.student_id is null or p.id = a.student_id)
     order by p.display_name limit least(greatest(lim, 1), 2000)) x);
 end $$;
 revoke all on function public.ait_assign_progress(uuid, int) from public, anon;
@@ -677,7 +681,7 @@ grant execute on function public.ait_children(), public.ait_child(uuid) to authe
 -- Қайта іске қосуға қауіпсіз. core.js attention-пен бірдей.
 -- =====================================================================
 -- Себептер: idle — 4 күн және одан көп жаттықпаған (days = null: әлі бастамаған);
--- assign — мерзімі бүгін–2 күн ішіндегі тапсырма аяқталмаған (ең жақыны);
+-- assign — мерзімі бүгін–2 күн ішіндегі аяқталмаған тапсырма (ең жақыны);
 -- stuck — кемінде 4 жауаптан кейін дағды 30%-дан төмен (ең әлсізі, әзірлеудегі модульсіз).
 -- Реті: ұпай = idle 100 + күн, assign 50, stuck 10; кейін аты бойынша.
 create or replace function public.ait_attention(lim int default 7) returns jsonb
@@ -695,11 +699,11 @@ begin
             join public.ait_skills_meta m on m.id = k.skill and not m.draft
             where k.n >= 4 and k.p < 0.3 order by k.student_id, k.p, k.skill),
   asg as (select * from public.ait_assign a where a.curator_id = me and a.due between current_date and current_date + 2),
-  prog as (select s.id, a.id aid, a.title, a.due, a.skills, public.ait_assign_counts(s.id, a) c from studs s cross join asg a),
-  pend as (select distinct on (id) id, aid, title, due,
+  prog as (select s.id, a.id aid, a.title, a.due, a.skills, public.ait_assign_counts(s.id, a) c from studs s join asg a on a.student_id is null or a.student_id = s.id),
+  pend as (select id, aid, title, due,
                   (select sum(least(3, coalesce((c ->> x)::int, 0))) from unnest(skills) x)::int done, 3 * cardinality(skills) need
-           from prog order by id, due, title),
-  pend2 as (select * from pend where done < need),
+           from prog),
+  pend2 as (select distinct on (id) * from pend where done < need order by id, due, title),
   flag as (
     select s.id, s.display_name name,
       (case when i.id is not null then 100 + coalesce(i.days, 0) else 0 end) + (case when p.id is not null then 50 else 0 end) + (case when k.id is not null then 10 else 0 end) score,
