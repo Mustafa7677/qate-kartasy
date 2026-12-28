@@ -315,3 +315,50 @@ test('Жүктеме: 600 оқушы, 36 мыңнан астам жауап — 
   assert.ok(classMs < 5000 && meMs < 1000);
 });
 
+
+test('SQL: доработка бір рет, шеберлікке кірмейді, кезекте алғашқы нұсқамен; сыныптың өсімі core.js-пен бірдей', async () => {
+  const db = await makeDb();
+  const T = uid(1), T2 = uid(2);
+  const S = Array.from({ length: 6 }, (_, i) => uid(100 + i));
+  await users(db, [[T, 'curator', 'T'], [T2, 'curator', 'T2'], ...S.map((id, i) => [id, 'student', 'S' + i])]);
+  await db.query(`update profiles set curator_id = $1 where id = any($2)`, [T, S]);
+  // доработка
+  const o = CONTENT.open[0], zero = Object.fromEntries(o.rubric.map(c => [c.id, 0])), full = Object.fromEntries(o.rubric.map(c => [c.id, c.max]));
+  const ins = 'insert into ait_open(student_id, task_id, text, result, scores, skills, max_total, revision_of, review_status) values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id';
+  const id1 = (await db.query(ins, [S[0], o.id, 'бірінші', {}, zero, o.skills, C.maxOf(o), null, 'auto'])).rows[0].id;
+  const before = (await db.query('select skill, p from ait_skill where student_id = $1 order by skill', [S[0]])).rows;
+  await db.query(ins, [S[0], o.id, 'екінші', {}, full, o.skills, C.maxOf(o), id1, 'needs_review']);
+  await assert.rejects(db.query(ins, [S[0], o.id, 'үшінші', {}, full, o.skills, C.maxOf(o), id1, 'auto']));
+  assert.deepEqual((await db.query('select skill, p from ait_skill where student_id = $1 order by skill', [S[0]])).rows, before);
+  await db.query('select ait_rebuild($1)', [S[0]]);
+  assert.deepEqual((await db.query('select skill, p from ait_skill where student_id = $1 order by skill', [S[0]])).rows, before);
+  const q = (await as(db, T, 'select ait_queue(30) as q'))[0].q;
+  const row = q.rows.find(r => r.revision_of != null);
+  assert.equal(row.prev_text, 'бірінші'); assert.deepEqual(row.prev_scores, zero);
+  // сыныптың өсімі
+  const A = C.diagItems(CONTENT, 'A'), B = C.diagItems(CONTENT, 'B'), T0 = Date.parse('2027-01-10T08:00:00Z');
+  const r = (seed => () => (seed = (seed * 16807) % 2147483647) / 2147483647)(11);
+  const studs = S.map((id, i) => {
+    const attempts = [];
+    A.forEach((tk, j) => attempts.push({ task_id: tk.id, skill: tk.skill, correct: r() < 0.4, created_at: new Date(T0 + j * 1000).toISOString() }));
+    if (i % 3) A.slice(0, 5).forEach((tk, j) => attempts.push({ task_id: tk.id, skill: tk.skill, correct: true, created_at: new Date(T0 + DAY + j * 1000).toISOString() }));
+    const bs = i === 5 ? B.slice(2) : B;
+    bs.forEach((tk, j) => attempts.push({ task_id: tk.id, skill: tk.skill, correct: r() < 0.7, created_at: new Date(T0 + 20 * DAY + j * 1000).toISOString() }));
+    if (i % 2) bs.slice(0, 4).forEach((tk, j) => attempts.push({ task_id: tk.id, skill: tk.skill, correct: false, created_at: new Date(T0 + 21 * DAY + j * 1000).toISOString() }));
+    const mocks = i === 4 ? [] : [0, 1, 2].slice(0, 2 + (i % 2)).map(k => {
+      const modules = { ct: Math.round(100 * r()), aw: Math.round(100 * r()), rc: Math.round(100 * r()), qd: Math.round(100 * r()) };
+      return { n: 24, ok: Math.floor(24 * r()), seconds: 1200, modules, created_at: new Date(T0 + (5 + 10 * k) * DAY).toISOString() };
+    });
+    return { id, attempts, mocks };
+  });
+  for (const s of studs) {
+    for (const a of s.attempts) await db.query('insert into ait_attempts(student_id, task_id, skill, correct, created_at) values ($1,$2,$3,$4,$5)', [s.id, a.task_id, a.skill, a.correct, a.created_at]);
+    for (const m of s.mocks) await db.query('insert into ait_mock(student_id, n, ok, seconds, modules, created_at) values ($1,$2,$3,$4,$5,$6)', [s.id, m.n, m.ok, m.seconds, m.modules, m.created_at]);
+  }
+  const g = (await as(db, T, 'select ait_class_growth($1, $2) as g', [A.length, B.length]))[0].g;
+  const want = C.classGrowth(studs, CONTENT);
+  assert.equal(want.diag.n, 5); assert.equal(want.mock.n, 5);
+  assert.deepEqual(g, want);
+  assert.deepEqual((await as(db, T2, 'select ait_class_growth($1, $2) as g', [A.length, B.length]))[0].g, {});
+  await assert.rejects(as(db, S[0], 'select ait_class_growth()'));
+});

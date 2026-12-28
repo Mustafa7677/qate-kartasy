@@ -5,7 +5,7 @@ import {
   aiAgreement, reviewQueue, taskStats, classPage, stateFromServer, bankFlags, guessOf,
   isDiag, diagItems, diagRounds, diagNext, diagGrowth, weekReport, reportText,
   assignProgress, assignCounts, assignSession, assignClass, wrongTasks, ASSIGN_N,
-  MOCK, mockItems, mockResult,
+  MOCK, mockItems, mockResult, classGrowth,
 } from './lib/core.js';
 import { CONTENT } from './content/index.js';
 import { UI } from './i18n.js';
@@ -76,12 +76,13 @@ async function makeReal() {
       const rest = JSON.parse(localStorage.getItem(key) || '[]').slice(box.length);
       localStorage.setItem(key, JSON.stringify(rest));
     },
-    async checkOpen(task, text) {
-      const r = await sb.functions.invoke('check-open-answer', { body: { task_id: task.id, text, lang } });
+    async checkOpen(task, text, revisionOf = null) {
+      const r = await sb.functions.invoke('check-open-answer', { body: { task_id: task.id, text, lang, ...(revisionOf != null ? { revision_of: revisionOf } : {}) } });
       if (r.error) throw await fnErr(r.error);
       return r.data;
     },
     async klass(q, off, lim) { return must(await sb.rpc('ait_class', { q, off, lim })); },
+    async growth() { return must(await sb.rpc('ait_class_growth', { na: diagItems(CONTENT, 'A').length, nb: diagItems(CONTENT, 'B').length })) || {}; },
     async queue(lim) { return must(await sb.rpc('ait_queue', { lim })); },
     async reviewed() { return must(await sb.rpc('ait_reviewed', { lim: 500 })); },
     async review(id, ok, scores, note) { must(await sb.rpc('ait_review', { open_id: id, ok, marks: ok ? null : scores, note })); },
@@ -198,12 +199,17 @@ function makeDemo() {
     },
     async saveAttempt(me, task, answer, correct) { const d = load(); d.attempts.push({ task_id: task.id, skill: task.skill, correct, created_at: new Date().toISOString() }); save(d); },
     async flush() {},
-    async checkOpen(task, text) {
+    async checkOpen(task, text, revisionOf = null) {
       await new Promise(res => setTimeout(res, 700));
-      const res = demoCheckOpen(task, text, lang);
       const d = load();
+      if (revisionOf != null) {
+        const prev = d.opens.find(o => o.id === revisionOf);
+        if (!prev || prev.task_id !== task.id || prev.revision_of) throw new Error(lang === 'ru' ? 'Нельзя доработать этот ответ' : 'Бұл жауапты жақсартуға болмайды');
+        if (d.opens.some(o => o.revision_of === revisionOf)) throw new Error(lang === 'ru' ? 'Этот ответ уже доработан' : 'Бұл жауап жақсартылып қойған');
+      }
+      const res = demoCheckOpen(task, text, lang);
       const row = { id: 'me' + Date.now(), student_id: 'me', task_id: task.id, text, result: res, scores: Object.fromEntries(res.criteria.map(c => [c.id, c.score])),
-        teacher_scores: null, confidence: res.confidence, review_status: 'needs_review', created_at: new Date().toISOString() };
+        teacher_scores: null, confidence: res.confidence, review_status: 'needs_review', created_at: new Date().toISOString(), revision_of: revisionOf };
       d.opens.push(row); save(d); return row;
     },
     async klass(q, off, lim) {
@@ -211,8 +217,13 @@ function makeDemo() {
       const students = [{ id: 'me', name: demoName('student'), attempts: mine.attempts, opens: mine.opens }, ...syn];
       return classPage(students, CONTENT, { q, off, lim });
     },
+    async growth() {
+      const mine = load();
+      return classGrowth([{ attempts: mine.attempts, mocks: loadM() }, ...syn], CONTENT);
+    },
     async queue(lim) {
-      const all = reviewQueue(allOpens());
+      const os = allOpens(), byId = Object.fromEntries(os.map(o => [o.id, o]));
+      const all = reviewQueue(os).map(o => o.revision_of && byId[o.revision_of] ? { ...o, prev_text: byId[o.revision_of].text, prev_scores: byId[o.revision_of].scores } : o);
       return { total: all.length, rows: all.slice(0, lim) };
     },
     async reviewed() { return allOpens().filter(o => o.review_status === 'confirmed' || o.review_status === 'corrected'); },
@@ -380,7 +391,8 @@ async function runSession(items, { diag = false } = {}) {
     }, () => { i++; step(); }, { diag: it.kind === 'diag' });
     if (it.kind === 'open') return openView(view, OPEN[it.id], head, row => {
       OPEN[it.id].skills.forEach(s => touched.add(s));
-      applyOpen(state, OPEN[it.id], fractionOf(row, OPEN[it.id])); hist.opens.push(row);
+      if (row.revision_of == null) applyOpen(state, OPEN[it.id], fractionOf(row, OPEN[it.id]));
+      hist.opens.push(row);
     }, () => { i++; step(); });
   };
   const summary = () => {
@@ -445,24 +457,43 @@ function openView(view, task, head, onResult, onNext) {
   const tx = $('#tx'), wc = $('#wc'), dkey = 'ait.draft.' + task.id;
   tx.oninput = () => { const n = words(tx.value); wc.textContent = n; wc.className = n < lo || n > hi ? 'warn' : 'good'; localStorage.setItem(dkey, tx.value); };
   tx.value = localStorage.getItem(dkey) || ''; tx.oninput();
+  const render = (row, prev) => {
+    const res = row.result ? sanitizeOpenResult(row.result, task) : sanitizeOpenResult({ criteria: task.rubric.map(c => ({ id: c.id, score: row.scores?.[c.id] })) }, task);
+    const before = prev ? Math.round(fractionOf(prev, task) * maxOf(task)) : null;
+    return `<div class="fb">${prev ? `<p><b>${t('revised')}:</b> ${before} → ${res.total} / ${res.max} (${res.total - before >= 0 ? '+' : ''}${res.total - before})</p>` : ''}<p class="big">${t('total')}: ${res.total} / ${res.max}</p>
+        <div class="crit">${res.criteria.map(c => { const r = task.rubric.find(x => x.id === c.id); return `<div><div class="b"><span>${esc(L(r.name))}</span><b>${c.score}/${c.max}</b></div>${c.feedback ? `<p>${esc(c.feedback)}</p>` : ''}${c.evidence ? `<p class="note">«${esc(c.evidence)}»</p>` : ''}</div>`; }).join('')}</div>
+        ${res.summary ? `<p>${esc(res.summary)}</p>` : ''}${res.next_step ? `<p><b>${t('nextStep')}:</b> ${esc(res.next_step)}</p>` : ''}
+        ${task.key ? prev || first ? `<p class="note">${esc(L(task.key))}</p>` : `<details class="rub" id="ky"><summary>${t('showKey')}</summary><p class="note">${esc(L(task.key))}</p></details>` : ''}
+        <p class="note">${DEMO ? t('demoCheck') + ' ' : ''}${row.review_status === 'needs_review' ? t('lowConf') : ''}</p></div>`;
+  };
+  let first = null;
   $('#sb').onclick = async () => {
     const text = tx.value.trim(); if (words(text) < 5) return;
     if (navigator.onLine === false) { $('#fb').innerHTML = `<p class="err">${t('offline')}</p>`; return; }
     const b = $('#sb'); b.disabled = true; b.textContent = t('checking');
     try {
-      const row = await api.checkOpen(task, text);
-      const res = row.result ? sanitizeOpenResult(row.result, task) : sanitizeOpenResult({ criteria: task.rubric.map(c => ({ id: c.id, score: row.scores?.[c.id] })) }, task);
+      const row = await api.checkOpen(task, text, first ? first.id : null);
       tx.disabled = true;
-      $('#fb').innerHTML = `<div class="fb"><p class="big">${t('total')}: ${res.total} / ${res.max}</p>
-        <div class="crit">${res.criteria.map(c => { const r = task.rubric.find(x => x.id === c.id); return `<div><div class="b"><span>${esc(L(r.name))}</span><b>${c.score}/${c.max}</b></div>${c.feedback ? `<p>${esc(c.feedback)}</p>` : ''}${c.evidence ? `<p class="note">«${esc(c.evidence)}»</p>` : ''}</div>`; }).join('')}</div>
-        ${res.summary ? `<p>${esc(res.summary)}</p>` : ''}${res.next_step ? `<p><b>${t('nextStep')}:</b> ${esc(res.next_step)}</p>` : ''}
-        ${task.key ? `<p class="note">${esc(L(task.key))}</p>` : ''}
-        <p class="note">${DEMO ? t('demoCheck') + ' ' : ''}${row.review_status === 'needs_review' ? t('lowConf') : ''}</p></div>`;
+      $('#fb').innerHTML = render(row, first);
       localStorage.removeItem(dkey);
       onResult(row);
       b.disabled = false; b.textContent = t('next'); b.onclick = onNext;
-    } catch (e) { b.disabled = false; b.textContent = t('submit'); $('#fb').innerHTML = `<p class="err">${t('errAi')}: ${esc(e.message)}</p>`; }
+      $('#rv')?.remove();
+      $('#ky')?.addEventListener('toggle', () => { if ($('#ky').open) $('#rv')?.remove(); });
+      if (!first) {
+        first = row;
+        b.insertAdjacentHTML('afterend', ` <button class="ghost" id="rv">${t('revise')}</button>`);
+        $('#rv').onclick = () => {
+          tx.disabled = false; tx.focus();
+          $('#fb').insertAdjacentHTML('afterbegin', `<p class="note">${t('reviseNote')}</p>`);
+          $('#rv').remove();
+          b.textContent = t('sendRevision');
+          b.onclick = submitAgain;
+        };
+      }
+    } catch (e) { b.disabled = false; b.textContent = first ? t('sendRevision') : t('submit'); $('#fb').innerHTML = (first ? render(first, null) : '') + `<p class="err">${t('errAi')}: ${esc(e.message)}</p>`; }
   };
+  const submitAgain = $('#sb').onclick;
 }
 
 const modName = id => esc(L(MODULES.find(m => m.id === id).name));
@@ -590,7 +621,7 @@ VIEWS.profile = async view => {
       ${!DEMO && me.curator_id == null ? `<h3>${t('joinCode')}</h3><div class="row"><input id="jc" maxlength="12"><button id="jb" class="ghost">${t('join')}</button></div><p id="jm"></p>` : ''}</section>
     <section class="panel"><h2>${t('skills')}</h2><table class="tbl"><tbody>${SKILLS.map(s => { const st = skillStatus(s.id); return `<tr><td>${esc(L(s.name))}</td><td><span class="tag st-${st}">${t('status')[st]}</span></td><td>${pct(state.skills[s.id].p)}%</td></tr>`; }).join('')}</tbody></table>
       ${due.length ? `<p class="note">${t('status').due}: ${due.map(id => esc(L(SKILL[id].name))).join(', ')}</p>` : ''}</section></div>
-    <section class="panel"><h2>${t('history')}</h2>${hist.opens.length ? hist.opens.slice().reverse().map(o => { const tk = OPEN[o.task_id]; if (!tk) return ''; const f = fractionOf(o, tk); return `<div class="hrow"><span>${new Date(o.created_at).toLocaleDateString(lang === 'ru' ? 'ru-RU' : 'kk-KZ')}</span><span>${esc(L(tk.prompt)).slice(0, 80)}…</span><b>${Math.round(f * maxOf(tk))}/${maxOf(tk)}</b><span class="tag">${o.review_status === 'needs_review' ? '⏳' : o.review_status === 'corrected' || o.review_status === 'confirmed' ? '✓' : ''}</span></div>`; }).join('') : `<p class="note">${t('empty')}</p>`}</section>`;
+    <section class="panel"><h2>${t('history')}</h2>${hist.opens.length ? hist.opens.slice().reverse().map(o => { const tk = OPEN[o.task_id]; if (!tk) return ''; const f = fractionOf(o, tk); return `<div class="hrow"><span>${new Date(o.created_at).toLocaleDateString(lang === 'ru' ? 'ru-RU' : 'kk-KZ')}</span><span>${esc(L(tk.prompt)).slice(0, 80)}…</span><b>${Math.round(f * maxOf(tk))}/${maxOf(tk)}</b><span class="tag">${o.revision_of != null ? t('revisionTag') + ' ' : ''}${o.review_status === 'needs_review' ? '⏳' : o.review_status === 'corrected' || o.review_status === 'confirmed' ? '✓' : ''}</span></div>`; }).join('') : `<p class="note">${t('empty')}</p>`}</section>`;
   wireCopy(view, rp.text);
   $('#jb')?.addEventListener('click', async () => { try { const n = await api.joinCurator($('#jc').value.trim()); $('#jm').className = 'ok'; $('#jm').textContent = n; me = await api.profile(); } catch (e) { $('#jm').className = 'err'; $('#jm').textContent = e.message; } });
 };
@@ -600,13 +631,26 @@ VIEWS.profile = async view => {
    ====================================================================== */
 const PAGE = 50;
 let kq = '', koff = 0;
+let gCache = null;
+const growthCached = async () => {
+  if (gCache && Date.now() - gCache.at < 60000) return gCache.g;
+  const g = await api.growth().catch(e => (console.warn('growth', e), null));
+  gCache = { at: Date.now(), g }; return g;
+};
+const growthPanel = g => {
+  const part = (title, x) => x ? `<div class="grow"><p class="kicker">${title} · ${x.n} ${t('growthN')}</p>
+    <p class="big">${x.before}% → ${x.after}% <small class="delta">${x.after - x.before >= 0 ? '+' : ''}${x.after - x.before}</small></p>
+    <div class="bars">${MODULES.filter(m => x.modules[m.id]).map(m => { const v = x.modules[m.id]; return `<div class="b"><span>${modName(m.id)}</span><div class="t"><div class="f" style="width:${v.after}%"></div><i class="mk" style="left:${v.before}%"></i></div><b>${v.before}→${v.after}</b></div>`; }).join('')}</div></div>` : '';
+  return `<section class="panel" data-role="growth"><h2>${t('growth')}</h2>${g.diag || g.mock ? part(t('growthDiag'), g.diag) + part(t('growthMock'), g.mock) + `<p class="note">${t('growthNote')}</p>` : `<p class="note">${t('growthEmpty')}</p>`}</section>`;
+};
 VIEWS.klass = async view => {
-  const k = await api.klass(kq, koff, PAGE);
+  const [k, g] = await Promise.all([api.klass(kq, koff, PAGE), growthCached()]);
   const mods = MODULES.filter(m => !m.draft);
   const now = Date.now();
   const idle = r => r.last ? Math.floor((now - r.last) / DAY) : null;
   view.innerHTML = `${!DEMO && me.join_code ? `<p class="note">${t('yourCode')}: <b>${esc(me.join_code)}</b></p>` : ''}
     <section class="panel"><h2>${t('weakest')}</h2>${k.weak.length ? `<div class="bars">${k.weak.map(w => `<div class="b"><span>${esc(L(SKILL[w.id].name))}</span><div class="t"><div class="f" style="width:${Math.round(100 * w.low / w.of)}%;background:var(--c4)"></div></div><b>${w.low}/${w.of}</b></div>`).join('')}</div><p class="note">${t('lowOf')}</p>` : `<p class="note">${t('empty')}</p>`}</section>
+    ${g ? growthPanel(g) : ''}
     <section class="panel scroll"><div class="row"><input id="ks" placeholder="${t('search')}" value="${esc(kq)}" style="max-width:320px"><span class="note">${t('shown')} ${k.total ? koff + 1 : 0}–${koff + k.rows.length} ${t('of')} ${k.total}</span></div>
       <table class="tbl mtx"><thead><tr><th>${t('student_')}</th>${mods.map(m => `<th>${esc(L(m.name))}</th>`).join('')}<th>${t('masteredN')}</th><th></th></tr></thead><tbody>
       ${k.rows.map(r => `<tr><td><button class="link" data-sid="${esc(r.id)}">${esc(r.name)}</button></td>${mods.map(m => { const v = r.modules[m.id] ?? 20; return `<td class="mcell" style="background:${colOf(v / 100)}">${v}</td>`; }).join('')}<td>${r.mastered}</td><td class="note">${idle(r) == null ? '—' : idle(r) >= 3 ? `${idle(r)} ${t('idle')}` : ''}</td></tr>`).join('')}
@@ -664,7 +708,7 @@ VIEWS.queue = async view => {
   const q = await api.queue(30);
   if (!q.rows.length) { view.innerHTML = `<section class="panel"><p>${t('queueEmpty')}</p></section>`; return; }
   view.innerHTML = `<p class="note">${t('inQueue')}: ${q.total}${q.total > q.rows.length ? ` · ${t('shownFirst')} ${q.rows.length}` : ''}</p>` + q.rows.map(o => { const tk = OPEN[o.task_id]; if (!tk) return ''; return `<section class="panel" data-id="${esc(o.id)}"><p class="kicker">${esc(o.name)} · ${new Date(o.created_at).toLocaleString(lang === 'ru' ? 'ru-RU' : 'kk-KZ')} ${o.confidence === 'low' ? '· low' : ''}</p>
-    <h3>${esc(L(tk.prompt))}</h3><blockquote class="stim">${esc(o.text)}</blockquote>
+    <h3>${esc(L(tk.prompt))}</h3>${o.revision_of ? `<p class="note"><span class="tag">${t('revisionTag')}</span> ${t('firstVersion')}: ${tk.rubric.reduce((a, c) => a + (o.prev_scores?.[c.id] ?? 0), 0)}/${maxOf(tk)}</p>${o.prev_text ? `<details class="rub"><summary>${t('firstVersion')}</summary><blockquote class="stim">${esc(o.prev_text)}</blockquote></details>` : ''}` : ''}<blockquote class="stim">${esc(o.text)}</blockquote>
     <table class="tbl"><thead><tr><th></th><th>${t('aiScore')}</th><th>${t('teacherScore')}</th></tr></thead><tbody>${tk.rubric.map(c => `<tr><td>${esc(L(c.name))}<br><small class="note">${esc(L(c.desc))}</small></td><td>${o.scores?.[c.id] ?? 0}/${c.max}</td><td><select data-c="${c.id}">${Array.from({ length: c.max + 1 }, (_, v) => `<option ${v === (o.scores?.[c.id] ?? 0) ? 'selected' : ''}>${v}</option>`).join('')}</select></td></tr>`).join('')}</tbody></table>
     <label>${t('note')}<input class="nt" maxlength="500"></label><div class="row"><button class="cf">${t('confirmBtn')}</button><button class="ghost fx">${t('saveFix')}</button></div></section>`; }).join('');
   view.querySelectorAll('section[data-id]').forEach(sec => {
