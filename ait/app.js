@@ -1,0 +1,428 @@
+import { SUPABASE_URL, SUPABASE_ANON_KEY } from '../config.js';
+import {
+  tr, MODULES, SKILLS, SKILL, scoreClosed, initState, applyClosed, applyOpen, markRead, unlocked, dueSkills,
+  buildSession, profile, mastered, streak, replay, sanitizeOpenResult, words, demoCheckOpen, fractionOf, maxOf,
+  aiAgreement, reviewQueue, taskStats, classView,
+} from './lib/core.js';
+import { CONTENT } from './content/index.js';
+import { UI } from './i18n.js';
+
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const app = $('#app');
+const DEMO = !SUPABASE_URL || !SUPABASE_ANON_KEY;
+const DAY = 86400000;
+const TASK = Object.fromEntries(CONTENT.tasks.map(t => [t.id, t]));
+const OPEN = Object.fromEntries(CONTENT.open.map(o => [o.id, o]));
+const LESSON = Object.fromEntries(CONTENT.lessons.map(l => [l.skill, l]));
+
+let lang = localStorage.getItem('ait.lang') || ((navigator.language || '').toLowerCase().startsWith('ru') ? 'ru' : 'kk');
+const t = k => UI[lang][k] ?? UI.kk[k] ?? k;
+const L = o => tr(o, lang);
+const pct = p => Math.round(100 * p);
+const colOf = v => v >= .85 ? 'var(--c2)' : v >= .5 ? 'var(--c3)' : v >= .3 ? '#f0a04b' : 'var(--c4)';
+
+/* ======================================================================
+   Backend: real (Supabase) or demo (browser + synthetic class)
+   ====================================================================== */
+async function makeReal() {
+  const { createClient } = await import('https://esm.sh/@supabase/supabase-js@2.49.1');
+  const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  const must = ({ data, error }) => { if (error) throw new Error(error.message); return data; };
+  const fnErr = async e => { let m = e.message; try { m = (await e.context.json()).error || m; } catch {} return new Error(m); };
+  return {
+    async session() { return (await sb.auth.getSession()).data.session; },
+    async signUp({ email, password, role, name }) {
+      const r = await sb.auth.signUp({ email, password, options: { data: { role, display_name: name } } });
+      if (r.error) throw new Error(r.error.message);
+      return r.data.session ? 'ok' : 'confirm';
+    },
+    async signIn({ email, password }) { must(await sb.auth.signInWithPassword({ email, password })); },
+    async signOut() { await sb.auth.signOut(); },
+    async profile() { const u = (await sb.auth.getUser()).data.user; return must(await sb.from('profiles').select('*').eq('id', u.id).single()); },
+    async joinCurator(code) { return must(await sb.rpc('join_curator', { code })); },
+    async myHistory(me) {
+      const a = must(await sb.from('ait_attempts').select('task_id, correct, created_at').eq('student_id', me.id).order('created_at').limit(5000));
+      const o = must(await sb.from('ait_open').select('*').eq('student_id', me.id).order('created_at').limit(500));
+      return { attempts: a, opens: o };
+    },
+    async saveAttempt(me, task, answer, correct) {
+      must(await sb.from('ait_attempts').insert({ student_id: me.id, task_id: task.id, skill: task.skill, answer, correct }));
+    },
+    async checkOpen(task, text) {
+      const r = await sb.functions.invoke('check-open-answer', { body: { task_id: task.id, text, lang } });
+      if (r.error) throw await fnErr(r.error);
+      return r.data;
+    },
+    async klass(me) {
+      const studs = must(await sb.from('profiles').select('id, display_name').eq('curator_id', me.id).order('display_name'));
+      const ids = studs.map(s => s.id);
+      if (!ids.length) return { students: [], opens: [] };
+      const a = must(await sb.from('ait_attempts').select('student_id, task_id, correct, created_at').in('student_id', ids).limit(20000));
+      const o = must(await sb.from('ait_open').select('*').in('student_id', ids).order('created_at', { ascending: false }).limit(2000));
+      return {
+        students: studs.map(s => ({ id: s.id, name: s.display_name || '—', attempts: a.filter(x => x.student_id === s.id), opens: o.filter(x => x.student_id === s.id) })),
+        opens: o.map(x => ({ ...x, name: studs.find(s => s.id === x.student_id)?.display_name || '—' })),
+      };
+    },
+    async review(id, ok, scores, note) { must(await sb.rpc('ait_review', { open_id: id, ok, marks: ok ? null : scores, note })); },
+    async bankAttempts() { return must(await sb.from('ait_attempts').select('student_id, task_id, correct').order('created_at', { ascending: false }).limit(20000)); },
+  };
+}
+
+// Детерминді кездейсоқ сандар: синтетикалық сынып әр ашқанда бірдей болады.
+function rng(seed) { return () => (seed = (seed * 16807) % 2147483647) / 2147483647; }
+
+const SAMPLE = {
+  'ct.open.1': 'Әкімдік Лондонда шара жұмыс істеді, сондықтан бізде де жұмыс істейді деп ойлайды. Бірақ біздің қалада метро аз, автобус толы. Егер қоғамдық көлік жеткіліксіз болса, адамдар ақы төлеп, бәрібір көлікпен жүре береді.',
+  'aw.open.2': 'Ауыл жастары қалаға жұмыс іздеп көшеді. Ауылда жалақысы жақсы жұмыс аз. Сондықтан ауылда тек егде адамдар қалады.',
+  'qd.open.2': 'Хан Тәңірі 8000 метр емес, шамамен 7000 метр. Мен мұны энциклопедиядан тексерер едім. AI сенімді жазғанымен, сандарды әрқашан тексеру керек.',
+  'rc.open.2': 'Кітап оқитындардың балы 7,2, оқымайтындардікі 6,1, айырма 1,1 балл. Бірақ бұл кітап оқу себеп екенін дәлелдемейді, мүмкін олар жалпы көп оқиды.',
+  'aw.open.1': 'Менің ойымша, үй тапсырмасын толық алып тастау керек емес, бірақ азайту керек. Себебі оқушылар шаршайды. Мысалы, біздің сыныпта күніне 3 сағат кетеді. Кейбіреулер үй тапсырмасы білімді бекітеді дейді. Алайда аз, бірақ мақсатты тапсырма да жеткілікті. Қорыта айтқанда, сапасы маңызды.',
+};
+
+function makeDemo() {
+  const KEY = 'ait.demo.v1';
+  const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || { attempts: [], opens: [] }; } catch { return { attempts: [], opens: [] }; } };
+  const save = d => localStorage.setItem(KEY, JSON.stringify(d));
+  const users = {
+    student: { id: 'me', role: 'student', display_name: lang === 'ru' ? 'Вы (демо-ученик)' : 'Сіз (демо оқушы)' },
+    curator: { id: 'c0', role: 'curator', display_name: lang === 'ru' ? 'Демо-учитель' : 'Демо мұғалім', join_code: 'DEMO42' },
+    methodist: { id: 'm0', role: 'methodist', display_name: lang === 'ru' ? 'Демо-методист' : 'Демо әдіскер' },
+  };
+  // 30 синтетикалық оқушы: әр модульге өз қабілеті бар.
+  const names = ['Әлібек', 'Аружан', 'Дамир', 'Мадина', 'Ерасыл', 'Айгерім', 'Нұрсұлтан', 'Томирис', 'Ақжол', 'Дильназ', 'Санжар', 'Жансая', 'Арсен', 'Камила', 'Бекзат', 'Аяулым', 'Темірлан', 'Әсел', 'Алихан', 'Зере', 'Ислам', 'Мөлдір', 'Абылай', 'Інжу', 'Ерлан', 'Аида', 'Рамазан', 'Балжан', 'Мирас', 'Назерке'];
+  const r = rng(20270101), now = Date.now();
+  const syn = names.map((n, i) => {
+    const g = 0.3 + 0.6 * r(); const ab = Object.fromEntries(MODULES.map(m => [m.id, Math.min(.95, Math.max(.2, g + 0.3 * (r() - 0.5)))]));
+    const attempts = [], opens = [];
+    const k = 40 + Math.floor(r() * 40);
+    for (let j = 0; j < k; j++) {
+      const tk = CONTENT.tasks[Math.floor(r() * CONTENT.tasks.length)];
+      let pOk = ab[SKILL[tk.skill].module] * (0.75 + 0.5 * (j / k));
+      if (tk.id === 'ct.assume.3') pOk *= 0.2;                               // әдейі тым қиын
+      if (tk.id === 'qd.percent.3') pOk = 1.1 - ab.qd;                       // әдейі «кілтті тексер»: әлсіздер жиі дұрыс
+      if (tk.id === 'qd.safe.1') pOk = 0.99;                                 // әдейі тым оңай
+      attempts.push({ student_id: 's' + i, task_id: tk.id, correct: r() < Math.min(.99, pOk), created_at: new Date(now - (k - j) * DAY / 2 - r() * DAY * (i % 6)).toISOString() });
+    }
+    for (let j = 0; j < 2; j++) {
+      const o = CONTENT.open[Math.floor(r() * CONTENT.open.length)];
+      const ai = Object.fromEntries(o.rubric.map(c => [c.id, Math.min(c.max, Math.round(c.max * ab[o.module] * (0.6 + 0.8 * r())))]));
+      const roll = r();
+      const status = roll < .3 ? 'needs_review' : roll < .75 ? 'confirmed' : roll < .9 ? 'corrected' : 'auto';
+      const teacher = status === 'corrected' ? Object.fromEntries(o.rubric.map(c => [c.id, Math.max(0, Math.min(c.max, ai[c.id] + (r() < .5 ? -1 : r() < .5 ? 1 : 0)))])) : null;
+      opens.push({ id: 'o' + i + j, student_id: 's' + i, name: n, task_id: o.id, text: SAMPLE[o.id] || (lang === 'ru' ? '(синтетический ответ)' : '(синтетикалық жауап)'),
+        scores: ai, teacher_scores: teacher, review_status: status, confidence: r() < .3 ? 'low' : 'medium',
+        result: { summary: '', criteria: o.rubric.map(c => ({ id: c.id, score: ai[c.id], max: c.max, feedback: '' })) }, created_at: new Date(now - r() * 6 * DAY).toISOString() });
+    }
+    return { id: 's' + i, name: n + ' ' + 'ABDEKMNST'[i % 9] + '.', attempts, opens };
+  });
+  let current = null;
+  return {
+    demo: true,
+    async session() { return current ? { user: current } : null; },
+    async signUp() { throw new Error('demo'); },
+    async signIn({ role }) { current = users[role]; },
+    async signOut() { current = null; },
+    async profile() { return current; },
+    async joinCurator() { return users.curator.display_name; },
+    async myHistory() { return load(); },
+    async saveAttempt(me, task, answer, correct) { const d = load(); d.attempts.push({ task_id: task.id, correct, created_at: new Date().toISOString() }); save(d); },
+    async checkOpen(task, text) {
+      await new Promise(res => setTimeout(res, 700));
+      const res = demoCheckOpen(task, text, lang);
+      const d = load();
+      const row = { id: 'me' + Date.now(), student_id: 'me', task_id: task.id, text, result: res, scores: Object.fromEntries(res.criteria.map(c => [c.id, c.score])),
+        teacher_scores: null, confidence: res.confidence, review_status: 'needs_review', created_at: new Date().toISOString() };
+      d.opens.push(row); save(d); return row;
+    },
+    async klass() {
+      const mine = load();
+      const meRow = { id: 'me', name: users.student.display_name, attempts: mine.attempts, opens: mine.opens.map(o => ({ ...o, name: users.student.display_name })) };
+      const students = [meRow, ...syn];
+      return { students, opens: students.flatMap(s => s.opens.map(o => ({ ...o, name: o.name || s.name }))).sort((a, b) => b.created_at.localeCompare(a.created_at)) };
+    },
+    async review(id, ok, scores, note) {
+      const d = load(); const mineRow = d.opens.find(o => o.id === id);
+      const row = mineRow || syn.flatMap(s => s.opens).find(o => o.id === id);
+      Object.assign(row, { review_status: ok ? 'confirmed' : 'corrected', teacher_scores: ok ? null : scores, review_note: note });
+      if (mineRow) save(d);
+    },
+    async bankAttempts() { return [...syn.flatMap(s => s.attempts), ...load().attempts.map(a => ({ ...a, student_id: 'me' }))]; },
+  };
+}
+
+let api, me, state, hist;
+const readKey = () => 'ait.read.' + (me?.id || 'x');
+function rebuild() {
+  state = replay(hist.attempts, hist.opens, CONTENT);
+  for (const id of JSON.parse(localStorage.getItem(readKey()) || '[]')) markRead(state, id);
+}
+function rememberRead(skill) {
+  const xs = new Set(JSON.parse(localStorage.getItem(readKey()) || '[]')); xs.add(skill);
+  localStorage.setItem(readKey(), JSON.stringify([...xs])); markRead(state, skill);
+}
+
+/* ======================================================================
+   Shell
+   ====================================================================== */
+function header() {
+  $('#title').textContent = t('title');
+  document.documentElement.lang = lang;
+  $('#demoBar').hidden = !DEMO; $('#demoBar').textContent = t('demo');
+  $('#foot').textContent = t('disclaimer');
+  const langBtns = ['kk', 'ru'].map(l => `<button class="ghost sm${l === lang ? ' on' : ''}" data-lang="${l}">${l === 'kk' ? 'ҚАЗ' : 'РУС'}</button>`).join('');
+  $('#who').innerHTML = `${langBtns}${me ? `<span>${esc(me.display_name || '')} · ${esc(t(me.role))}</span><button class="ghost sm" id="out">${t('signOut')}</button>` : ''}`;
+  $('#who').querySelectorAll('[data-lang]').forEach(b => b.onclick = () => { lang = b.dataset.lang; localStorage.setItem('ait.lang', lang); route(); });
+  $('#out')?.addEventListener('click', async () => { await api.signOut(); me = null; route(); });
+}
+
+const TABS = {
+  student: ['today', 'book', 'profile'],
+  curator: ['klass', 'queue', 'accuracy'],
+  methodist: ['bank', 'book'],
+};
+let tab = null;
+
+async function route() {
+  header();
+  if (!me) return renderAuth();
+  const tabs = TABS[me.role];
+  if (!tabs) { app.innerHTML = `<div class="panel"><p>${lang === 'ru' ? 'Для этой роли тренажёр пока не предусмотрен.' : 'Бұл рөлге тренажёр әзірге жоқ.'}</p></div>`; return; }
+  if (!tabs.includes(tab)) tab = tabs[0];
+  app.innerHTML = `<nav class="tabs">${tabs.map(k => `<button data-tab="${k}" class="${k === tab ? 'on' : ''}">${t(k)}</button>`).join('')}</nav><div id="view"></div>`;
+  app.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { tab = b.dataset.tab; route(); });
+  const view = $('#view');
+  try {
+    if (me.role === 'student' && !hist) { hist = await api.myHistory(me); rebuild(); }
+    await VIEWS[tab](view);
+  } catch (e) { view.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+}
+
+function renderAuth() {
+  if (DEMO) {
+    app.innerHTML = `<section class="panel hero"><h1>${t('title')}</h1><p>${t('tagline')}</p><h3>${t('pickRole')}</h3>
+      <div class="row">${['student', 'curator', 'methodist'].map(r => `<button data-role="${r}">${t(r)}</button>`).join('')}</div></section>`;
+    app.querySelectorAll('[data-role]').forEach(b => b.onclick = async () => { await api.signIn({ role: b.dataset.role }); me = await api.profile(); hist = null; route(); });
+    return;
+  }
+  app.innerHTML = `<section class="panel hero"><h1>${t('title')}</h1><p>${t('tagline')}</p>
+    <label>${t('email')}<input id="em" type="email" autocomplete="email"></label>
+    <label>${t('password')}<input id="pw" type="password" autocomplete="current-password"></label>
+    <div class="row"><button id="si">${t('signIn')}</button></div>
+    <details><summary>${t('signUp')}</summary>
+      <label>${t('name')}<input id="nm"></label>
+      <label>${t('role')}<select id="rl"><option value="student">${t('student')}</option><option value="curator">${t('curator')}</option></select></label>
+      <button id="su" class="ghost">${t('signUp')}</button></details>
+    <p id="am" class="note"></p></section>`;
+  const creds = () => ({ email: $('#em').value.trim(), password: $('#pw').value });
+  $('#si').onclick = async () => { try { await api.signIn(creds()); me = await api.profile(); hist = null; route(); } catch (e) { $('#am').className = 'err'; $('#am').textContent = e.message; } };
+  $('#su').onclick = async () => {
+    try { const r = await api.signUp({ ...creds(), role: $('#rl').value, name: $('#nm').value.trim() }); if (r === 'confirm') { $('#am').className = 'ok'; $('#am').textContent = t('confirm'); } else { me = await api.profile(); route(); } }
+    catch (e) { $('#am').className = 'err'; $('#am').textContent = e.message; }
+  };
+}
+
+/* ======================================================================
+   Student
+   ====================================================================== */
+function skillStatus(id) {
+  const s = state.skills[id];
+  if (!unlocked(state, id)) return 'lock';
+  if (!s.n) return 'new';
+  if (s.p >= .85) return s.due <= Date.now() ? 'due' : 'ok';
+  return 'learn';
+}
+const bar = (label, v, extra = '') => `<div class="b"><span>${label}</span><div class="t"><div class="f" style="width:${Math.max(3, v)}%;background:${colOf(v / 100)}"></div></div><b>${v}%</b>${extra}</div>`;
+
+const VIEWS = {};
+VIEWS.today = async view => {
+  const ses = buildSession(state, CONTENT);
+  const prof = profile(state);
+  view.innerHTML = `<div class="grid2">
+    <section class="panel"><p class="kicker">${t('today20')}</p>
+      <h2>${esc(L(SKILL[ses.target].name))}</h2>
+      <p class="note">${esc(L(MODULES.find(m => m.id === ses.module).name))} · ${Math.round(ses.minutes)} ${t('minutes')}</p>
+      <ol class="plan">${ses.items.map(it => `<li><b>${it.kind === 'lesson' ? t('lesson') : it.kind === 'open' ? t('open') : t('task')}</b> ${it.kind === 'lesson' ? esc(L(SKILL[it.skill].name)) : it.kind === 'task' ? esc(L(SKILL[TASK[it.id].skill].name)) + (it.review ? ` · ${t('review')}` : '') : esc(L(OPEN[it.id].prompt)).slice(0, 90) + '…'}</li>`).join('')}</ol>
+      <button id="go">${t('start')}</button></section>
+    <section class="panel"><div class="stats"><div><b>${streak(state)}</b><span>${t('streak')}</span></div><div><b>${mastered(state)}/${SKILLS.length}</b><span>${t('masteredN')}</span></div></div>
+      <div class="bars">${prof.map(m => bar(esc(L(MODULES.find(x => x.id === m.id).name)), m.score)).join('')}</div></section></div>`;
+  $('#go').onclick = () => runSession(ses.items);
+};
+
+async function runSession(items) {
+  const view = $('#view');
+  const before = Object.fromEntries(SKILLS.map(s => [s.id, state.skills[s.id].p]));
+  let i = 0, ok = 0, closed = 0;
+  const touched = new Set();
+  const step = () => {
+    if (i >= items.length) return summary();
+    const it = items[i];
+    const head = `<p class="kicker">${i + 1} / ${items.length}</p><div class="prog"><div style="width:${100 * i / items.length}%"></div></div>`;
+    if (it.kind === 'lesson') return lessonView(view, it.skill, head, () => { rememberRead(it.skill); i++; step(); });
+    if (it.kind === 'task') return taskView(view, TASK[it.id], head, async (answer, correct) => {
+      closed++; if (correct) ok++; touched.add(TASK[it.id].skill);
+      applyClosed(state, TASK[it.id], correct); hist.attempts.push({ task_id: it.id, correct, created_at: new Date().toISOString() });
+      api.saveAttempt(me, TASK[it.id], answer, correct).catch(e => console.error(e));
+    }, () => { i++; step(); });
+    if (it.kind === 'open') return openView(view, OPEN[it.id], head, row => {
+      OPEN[it.id].skills.forEach(s => touched.add(s));
+      applyOpen(state, OPEN[it.id], fractionOf(row, OPEN[it.id])); hist.opens.push(row);
+    }, () => { i++; step(); });
+  };
+  const summary = () => {
+    view.innerHTML = `<section class="panel"><h2>${t('done')}</h2>${closed ? `<p class="big">${ok} / ${closed} ${t('correctOf')}</p>` : ''}
+      <h3>${t('skillNow')}</h3><div class="bars">${[...touched].map(id => bar(esc(L(SKILL[id].name)), pct(state.skills[id].p), `<small class="delta">${pct(state.skills[id].p) - pct(before[id]) >= 0 ? '+' : ''}${pct(state.skills[id].p) - pct(before[id])}</small>`)).join('')}</div>
+      <button id="home">${t('back')}</button></section>`;
+    $('#home').onclick = () => { tab = 'today'; route(); };
+  };
+  step();
+}
+
+function lessonView(view, skill, head, onDone) {
+  const l = LESSON[skill];
+  view.innerHTML = `<section class="panel lesson">${head}<p class="kicker">${t('lesson')} · ${esc(L(MODULES.find(m => m.id === SKILL[skill].module).name))}</p>
+    <h2>${esc(L(SKILL[skill].name))}</h2>${(l.body[lang] || l.body.kk).map(p => `<p>${esc(p)}</p>`).join('')}
+    <div class="example"><b>${t('example')}</b><p>${esc(L(l.example))}</p></div><button id="ok">${t('got')}</button></section>`;
+  $('#ok').onclick = onDone;
+}
+
+function taskView(view, task, head, onAnswer, onNext) {
+  const opts = task.opts ? (task.opts[lang] || task.opts.kk) : [];
+  let body = '';
+  if (task.type === 'single') body = opts.map((o, k) => `<label class="opt"><input type="radio" name="a" value="${k}"> ${esc(o)}</label>`).join('');
+  if (task.type === 'multi') body = opts.map((o, k) => `<label class="opt"><input type="checkbox" name="a" value="${k}"> ${esc(o)}</label>`).join('');
+  if (task.type === 'order') body = `<p class="note">${t('clickOrder')}</p>${opts.map((o, k) => `<button class="opt ordr ghost" data-k="${k}">${esc(o)}</button>`).join('')}<ol id="seq" class="seq"></ol><button class="ghost sm" id="rs">${t('reset')}</button>`;
+  if (task.type === 'number') body = `<label>${t('yourAnswer')}<input id="num" inputmode="decimal" autocomplete="off">${task.unit ? `<small>${esc(task.unit)}</small>` : ''}</label>`;
+  view.innerHTML = `<section class="panel">${head}<p class="kicker">${t('task')} · ${esc(L(SKILL[task.skill].name))}</p>
+    ${task.stim ? `<blockquote class="stim">${esc(L(task.stim))}</blockquote>` : ''}<h3>${esc(L(task.q))}</h3><div class="opts">${body}</div>
+    <div id="fb"></div><button id="ck">${t('check')}</button></section>`;
+  let seq = [];
+  if (task.type === 'order') {
+    const draw = () => { $('#seq').innerHTML = seq.map(k => `<li>${esc(opts[k])}</li>`).join(''); view.querySelectorAll('.ordr').forEach(b => b.disabled = seq.includes(+b.dataset.k)); };
+    view.querySelectorAll('.ordr').forEach(b => b.onclick = () => { seq.push(+b.dataset.k); draw(); });
+    $('#rs').onclick = () => { seq = []; draw(); };
+  }
+  $('#ck').onclick = async () => {
+    let answer;
+    if (task.type === 'single') answer = view.querySelector('input[name=a]:checked')?.value ?? '';
+    if (task.type === 'multi') answer = [...view.querySelectorAll('input[name=a]:checked')].map(x => +x.value);
+    if (task.type === 'order') answer = seq;
+    if (task.type === 'number') answer = $('#num').value;
+    if (answer === '' || (Array.isArray(answer) && !answer.length)) return;
+    const correct = scoreClosed(task, answer);
+    view.querySelectorAll('input,.ordr,#rs').forEach(x => x.disabled = true);
+    const key = task.type === 'number' ? `${task.ans}${task.unit ? ' ' + task.unit : ''}` : task.type === 'order' ? task.ans.map(k => opts[k]).join(' → ') : [].concat(task.ans).map(k => opts[k]).join('; ');
+    $('#fb').innerHTML = `<div class="fb ${correct ? 'good' : 'bad'}"><b>${correct ? t('right') : t('wrong')}</b>${correct ? '' : `<p>${esc(key)}</p>`}<p>${esc(L(task.why))}</p></div>`;
+    await onAnswer(answer, correct);
+    const b = $('#ck'); b.textContent = t('next'); b.onclick = onNext;
+  };
+}
+
+function openView(view, task, head, onResult, onNext) {
+  const [lo, hi] = task.words;
+  view.innerHTML = `<section class="panel">${head}<p class="kicker">${t('open')} · ${task.skills.map(s => esc(L(SKILL[s].name))).join(', ')}</p>
+    ${task.stim ? `<blockquote class="stim">${esc(L(task.stim))}</blockquote>` : ''}<h3>${esc(L(task.prompt))}</h3>
+    <details class="rub"><summary>${t('criteria')}</summary><ul>${task.rubric.map(c => `<li><b>${esc(L(c.name))}</b> (${c.max}) — ${esc(L(c.desc))}</li>`).join('')}</ul></details>
+    <textarea id="tx" rows="9" maxlength="4000"></textarea><p class="note"><span id="wc">0</span> ${t('words')} · ${t('target')}: ${lo}–${hi}</p>
+    <div id="fb"></div><button id="sb">${t('submit')}</button></section>`;
+  const tx = $('#tx'), wc = $('#wc');
+  tx.oninput = () => { const n = words(tx.value); wc.textContent = n; wc.className = n < lo || n > hi ? 'warn' : 'good'; };
+  $('#sb').onclick = async () => {
+    const text = tx.value.trim(); if (words(text) < 5) return;
+    const b = $('#sb'); b.disabled = true; b.textContent = t('checking');
+    try {
+      const row = await api.checkOpen(task, text);
+      const res = row.result ? sanitizeOpenResult(row.result, task) : sanitizeOpenResult({ criteria: task.rubric.map(c => ({ id: c.id, score: row.scores?.[c.id] })) }, task);
+      tx.disabled = true;
+      $('#fb').innerHTML = `<div class="fb"><p class="big">${t('total')}: ${res.total} / ${res.max}</p>
+        <div class="crit">${res.criteria.map(c => { const r = task.rubric.find(x => x.id === c.id); return `<div><div class="b"><span>${esc(L(r.name))}</span><b>${c.score}/${c.max}</b></div>${c.feedback ? `<p>${esc(c.feedback)}</p>` : ''}${c.evidence ? `<p class="note">«${esc(c.evidence)}»</p>` : ''}</div>`; }).join('')}</div>
+        ${res.summary ? `<p>${esc(res.summary)}</p>` : ''}${res.next_step ? `<p><b>${t('nextStep')}:</b> ${esc(res.next_step)}</p>` : ''}
+        ${task.key ? `<p class="note">${esc(L(task.key))}</p>` : ''}
+        <p class="note">${DEMO ? t('demoCheck') + ' ' : ''}${row.review_status === 'needs_review' ? t('lowConf') : ''}</p></div>`;
+      onResult(row);
+      b.disabled = false; b.textContent = t('next'); b.onclick = onNext;
+    } catch (e) { b.disabled = false; b.textContent = t('submit'); $('#fb').innerHTML = `<p class="err">${t('errAi')}: ${esc(e.message)}</p>`; }
+  };
+}
+
+VIEWS.book = async view => {
+  const isStu = me.role === 'student';
+  view.innerHTML = MODULES.map(m => `<section class="panel"><h2>${esc(L(m.name))}${m.draft ? ` <small class="tag">${t('draft')}</small>` : ''}</h2><p>${esc(L(CONTENT.intro[m.id]))}</p>
+    ${SKILLS.filter(s => s.module === m.id).map(s => {
+      const st = isStu ? skillStatus(s.id) : null;
+      return `<details class="skill"><summary><span>${esc(L(s.name))}</span>${isStu ? `<span class="tag st-${st}">${t('status')[st]} · ${pct(state.skills[s.id].p)}%</span>` : ''}</summary>
+        ${(LESSON[s.id].body[lang] || LESSON[s.id].body.kk).map(p => `<p>${esc(p)}</p>`).join('')}<div class="example"><b>${t('example')}</b><p>${esc(L(LESSON[s.id].example))}</p></div>
+        ${isStu ? (st === 'lock' ? `<p class="note">${t('locked')}${s.pre.map(p => esc(L(SKILL[p].name))).join(', ')}</p>` : `<button class="ghost sm" data-practice="${s.id}">${t('practice')}</button>`) : `<p class="note">${CONTENT.tasks.filter(x => x.skill === s.id).length} ${lang === 'ru' ? 'задач' : 'тапсырма'}</p>`}
+      </details>`; }).join('')}</section>`).join('');
+  view.querySelectorAll('[data-practice]').forEach(b => b.onclick = () => {
+    const id = b.dataset.practice;
+    const ts = CONTENT.tasks.filter(x => x.skill === id).sort((a, c) => (state.seen[a.id] || 0) - (state.seen[c.id] || 0));
+    runSession([{ kind: 'lesson', skill: id }, ...ts.map(x => ({ kind: 'task', id: x.id }))]);
+  });
+};
+
+VIEWS.profile = async view => {
+  const due = dueSkills(state);
+  view.innerHTML = `<div class="grid2"><section class="panel"><h2>${t('modules')}</h2><div class="bars">${profile(state).map(m => bar(esc(L(MODULES.find(x => x.id === m.id).name)), m.score)).join('')}</div>
+      ${!DEMO && me.curator_id == null ? `<h3>${t('joinCode')}</h3><div class="row"><input id="jc" maxlength="12"><button id="jb" class="ghost">${t('join')}</button></div><p id="jm"></p>` : ''}</section>
+    <section class="panel"><h2>${t('skills')}</h2><table class="tbl"><tbody>${SKILLS.map(s => { const st = skillStatus(s.id); return `<tr><td>${esc(L(s.name))}</td><td><span class="tag st-${st}">${t('status')[st]}</span></td><td>${pct(state.skills[s.id].p)}%</td></tr>`; }).join('')}</tbody></table>
+      ${due.length ? `<p class="note">${t('status').due}: ${due.map(id => esc(L(SKILL[id].name))).join(', ')}</p>` : ''}</section></div>
+    <section class="panel"><h2>${t('history')}</h2>${hist.opens.length ? hist.opens.slice().reverse().map(o => { const tk = OPEN[o.task_id]; if (!tk) return ''; const f = fractionOf(o, tk); return `<div class="hrow"><span>${new Date(o.created_at).toLocaleDateString(lang === 'ru' ? 'ru-RU' : 'kk-KZ')}</span><span>${esc(L(tk.prompt)).slice(0, 80)}…</span><b>${Math.round(f * maxOf(tk))}/${maxOf(tk)}</b><span class="tag">${o.review_status === 'needs_review' ? '⏳' : o.review_status === 'corrected' || o.review_status === 'confirmed' ? '✓' : ''}</span></div>`; }).join('') : `<p class="note">${t('empty')}</p>`}</section>`;
+  $('#jb')?.addEventListener('click', async () => { try { const n = await api.joinCurator($('#jc').value.trim()); $('#jm').className = 'ok'; $('#jm').textContent = n; me = await api.profile(); } catch (e) { $('#jm').className = 'err'; $('#jm').textContent = e.message; } });
+};
+
+/* ======================================================================
+   Teacher
+   ====================================================================== */
+VIEWS.klass = async view => {
+  const k = await api.klass(me);
+  const cv = classView(k.students, CONTENT);
+  const mods = MODULES.filter(m => !m.draft);
+  view.innerHTML = `${!DEMO && me.join_code ? `<p class="note">${t('yourCode')}: <b>${esc(me.join_code)}</b></p>` : ''}
+    <section class="panel"><h2>${t('weakest')}</h2>${cv.weak.length ? `<div class="bars">${cv.weak.map(w => `<div class="b"><span>${esc(L(SKILL[w.id].name))}</span><div class="t"><div class="f" style="width:${Math.round(100 * w.low / w.of)}%;background:var(--c4)"></div></div><b>${w.low}/${w.of}</b></div>`).join('')}</div><p class="note">${t('lowOf')}</p>` : `<p class="note">${t('empty')}</p>`}</section>
+    <section class="panel scroll"><table class="tbl mtx"><thead><tr><th>${t('student_')}</th>${mods.map(m => `<th>${esc(L(m.name))}</th>`).join('')}<th>${t('masteredN')}</th><th></th></tr></thead><tbody>
+      ${cv.rows.sort((a, b) => a.profile.reduce((x, y) => x + y.score, 0) - b.profile.reduce((x, y) => x + y.score, 0)).map(r => `<tr><td>${esc(r.name)}</td>${mods.map(m => { const v = r.profile.find(x => x.id === m.id).score; return `<td class="cell" style="background:${colOf(v / 100)}">${v}</td>`; }).join('')}<td>${r.mastered}</td><td class="note">${r.idle == null ? '—' : r.idle >= 3 ? `${r.idle} ${t('idle')}` : ''}</td></tr>`).join('')}
+    </tbody></table></section>`;
+};
+
+VIEWS.queue = async view => {
+  const k = await api.klass(me);
+  const q = reviewQueue(k.opens);
+  if (!q.length) { view.innerHTML = `<section class="panel"><p>${t('queueEmpty')}</p></section>`; return; }
+  view.innerHTML = q.map(o => { const tk = OPEN[o.task_id]; if (!tk) return ''; return `<section class="panel" data-id="${esc(o.id)}"><p class="kicker">${esc(o.name)} · ${new Date(o.created_at).toLocaleString(lang === 'ru' ? 'ru-RU' : 'kk-KZ')} ${o.confidence === 'low' ? '· low' : ''}</p>
+    <h3>${esc(L(tk.prompt))}</h3><blockquote class="stim">${esc(o.text)}</blockquote>
+    <table class="tbl"><thead><tr><th></th><th>${t('aiScore')}</th><th>${t('teacherScore')}</th></tr></thead><tbody>${tk.rubric.map(c => `<tr><td>${esc(L(c.name))}<br><small class="note">${esc(L(c.desc))}</small></td><td>${o.scores?.[c.id] ?? 0}/${c.max}</td><td><select data-c="${c.id}">${Array.from({ length: c.max + 1 }, (_, v) => `<option ${v === (o.scores?.[c.id] ?? 0) ? 'selected' : ''}>${v}</option>`).join('')}</select></td></tr>`).join('')}</tbody></table>
+    <label>${t('note')}<input class="nt" maxlength="500"></label><div class="row"><button class="cf">${t('confirmBtn')}</button><button class="ghost fx">${t('saveFix')}</button></div></section>`; }).join('');
+  view.querySelectorAll('section[data-id]').forEach(sec => {
+    const id = sec.dataset.id;
+    const get = () => Object.fromEntries([...sec.querySelectorAll('select[data-c]')].map(s => [s.dataset.c, +s.value]));
+    const go = async ok => { try { await api.review(id, ok, get(), sec.querySelector('.nt').value.trim()); sec.remove(); if (!view.querySelector('section')) route(); } catch (e) { sec.insertAdjacentHTML('beforeend', `<p class="err">${esc(e.message)}</p>`); } };
+    sec.querySelector('.cf').onclick = () => go(true);
+    sec.querySelector('.fx').onclick = () => go(false);
+  });
+};
+
+VIEWS.accuracy = async view => {
+  const k = await api.klass(me);
+  const a = aiAgreement(k.opens, CONTENT);
+  view.innerHTML = `<section class="panel"><div class="stats"><div><b>${a.reviewed}</b><span>${t('reviewed')}</span></div><div><b>${a.exact ?? '—'}${a.exact != null ? '%' : ''}</b><span>${t('exact')} (${a.criteria} ${t('criteriaN')})</span></div><div><b>${a.kappa ?? '—'}</b><span>${t('kappa')}</span></div></div><p class="note">${t('accNote')}</p></section>`;
+};
+
+/* ======================================================================
+   Methodist
+   ====================================================================== */
+VIEWS.bank = async view => {
+  const st = taskStats(await api.bankAttempts());
+  view.innerHTML = `<section class="panel scroll"><p class="note">${t('bankNote')}</p><table class="tbl"><thead><tr><th>ID</th><th>${t('task')}</th><th>${t('n')}</th><th>${t('p')}</th><th>${t('disc')}</th><th>${t('flags')}</th></tr></thead><tbody>
+    ${st.map(r => `<tr><td><code>${esc(r.id)}</code></td><td>${esc(L(TASK[r.id]?.q || '')).slice(0, 70)}</td><td>${r.n}</td><td>${r.p}</td><td>${r.disc ?? '—'}</td><td>${r.flags.map(f => `<span class="tag st-lock">${t('flag')[f]}</span>`).join(' ')}</td></tr>`).join('')}</tbody></table></section>`;
+};
+
+/* ======================================================================
+   Boot
+   ====================================================================== */
+(async () => {
+  api = DEMO ? makeDemo() : await makeReal();
+  try { if (await api.session()) me = await api.profile(); } catch { me = null; }
+  route();
+})();
