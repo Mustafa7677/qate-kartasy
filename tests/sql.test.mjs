@@ -257,6 +257,30 @@ test('SQL: мұғалім тапсырмасы — құқықтар, оқушы�
   assert.equal((await db.query('select count(*)::int c from ait_assign')).rows[0].c, 0);
 });
 
+test('SQL: сынақ тест нәтижесі — оқушы өзіне ғана жазады, өз мұғалімі көреді; әлсіз дағдыларда әзірлеудегі модуль жоқ', async () => {
+  const db = await makeDb();
+  const T = uid(1), T2 = uid(2), A = uid(100), B = uid(101);
+  await users(db, [[T, 'curator', 'T'], [T2, 'curator', 'T2'], [A, 'student', 'Аружан'], [B, 'student', 'Дамир']]);
+  await db.query('update profiles set curator_id = $1 where id in ($2, $3)', [T, A, B]);
+  const ins = "insert into ait_mock(student_id, n, ok, seconds, modules) values ($1, $2, $3, $4, $5)";
+  await as(db, A, ins, [A, 24, 15, 1500, { ct: 67, aw: 50, rc: 67, qd: 67 }]);
+  await assert.rejects(as(db, A, ins, [B, 24, 24, 10, {}]));        // басқаның атынан
+  await assert.rejects(as(db, A, ins, [A, 24, 30, 10, {}]));        // ok > n
+  await assert.rejects(as(db, T, ins, [A, 24, 20, 10, {}]));        // мұғалім жаза алмайды
+  await assert.rejects(as(db, A, 'update ait_mock set ok = 24'));
+  const me = (await as(db, A, 'select ait_me() as m'))[0].m;
+  assert.equal(me.mocks.length, 1); assert.equal(me.mocks[0].ok, 15); assert.deepEqual(me.mocks[0].modules, { ct: 67, aw: 50, rc: 67, qd: 67 });
+  assert.equal((await as(db, T, 'select ait_student($1) as s', [A]))[0].s.mocks.length, 1);
+  assert.equal((await as(db, T, 'select count(*)::int c from ait_mock'))[0].c, 1);
+  assert.equal((await as(db, T2, 'select count(*)::int c from ait_mock'))[0].c, 0);
+  assert.equal((await as(db, B, 'select count(*)::int c from ait_mock'))[0].c, 0);
+  // cr дағдыларында әлсіз нәтиже болса да, сынып тізіміне кірмейді
+  for (const t of CONTENT.tasks.filter(x => x.skill.startsWith('cr.'))) await as(db, A, 'insert into ait_attempts(student_id, task_id, skill, correct) values ($1,$2,$3,false)', [A, t.id, t.skill]);
+  await as(db, B, "insert into ait_attempts(student_id, task_id, skill, correct) values ($1,'qd.ai.1','qd.ai',false)", [B]);
+  const weak = (await as(db, T, "select ait_class('', 0, 50) as c"))[0].c.weak;
+  assert.ok(weak.length && weak.every(w => !w.id.startsWith('cr.')), JSON.stringify(weak));
+});
+
 test('Жүктеме: 600 оқушы, 36 мыңнан астам жауап — мұғалім беті мен әдіскер статистикасы', async () => {
   const db = await makeDb();
   const N = 600, PER = 60, curator = uid(1), M = uid(3);

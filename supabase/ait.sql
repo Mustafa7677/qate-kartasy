@@ -104,6 +104,9 @@ insert into public.ait_skills_meta(id, module) values
   ('qd.chart','qd'),('qd.percent','qd'),('qd.stats','qd'),('qd.corr','qd'),('qd.ai','qd'),('qd.safe','qd'),
   ('cr.ideas','cr'),('cr.constraint','cr'),('cr.user','cr')
 on conflict (id) do update set module = excluded.module;
+-- Әзірлеудегі модуль (cr) сыныптың әлсіз дағдылар тізіміне кірмейді
+alter table public.ait_skills_meta add column if not exists draft boolean not null default false;
+update public.ait_skills_meta set draft = (module = 'cr');
 alter table public.ait_skills_meta enable row level security;
 drop policy if exists ait_skills_meta_read on public.ait_skills_meta;
 create policy ait_skills_meta_read on public.ait_skills_meta for select using (true);
@@ -308,6 +311,7 @@ begin
     'weak', coalesce((select jsonb_agg(jsonb_build_object('id', skill, 'low', low, 'of', ofn) order by low desc, skill) from (
                select k.skill, count(*) filter (where k.p < 0.5) low, count(*) ofn
                from public.ait_skill k join public.profiles pr on pr.id = k.student_id
+               join public.ait_skills_meta sm on sm.id = k.skill and not sm.draft
                where pr.curator_id = me and k.n > 0 group by k.skill order by low desc, k.skill limit 5) w), '[]'::jsonb)
   ) into res;
   return res;
@@ -495,3 +499,49 @@ begin
 end $$;
 revoke all on function public.ait_assign_progress(uuid, int) from public, anon;
 grant execute on function public.ait_me(), public.ait_assign_progress(uuid, int) to authenticated;
+
+-- =====================================================================
+-- 5-нұсқа: сынақ тест (AIT форматына жақын, уақытпен)
+-- Тапсырма жауаптары ait_attempts-қа әдеттегідей түседі; мұнда тек тест нәтижесі сақталады.
+-- =====================================================================
+create table if not exists public.ait_mock (
+  id uuid primary key default gen_random_uuid(),
+  student_id uuid not null references public.profiles(id) on delete cascade,
+  n int not null check (n between 1 and 100),
+  ok int not null check (ok between 0 and 100),
+  seconds int not null check (seconds between 0 and 14400),
+  modules jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  check (ok <= n)
+);
+create index if not exists ait_mock_student on public.ait_mock(student_id, created_at desc);
+alter table public.ait_mock enable row level security;
+drop policy if exists ait_mock_read on public.ait_mock;
+create policy ait_mock_read on public.ait_mock for select using (
+  student_id = (select auth.uid())
+  or student_id in (select id from public.profiles where curator_id = (select auth.uid())));
+drop policy if exists ait_mock_insert on public.ait_mock;
+create policy ait_mock_insert on public.ait_mock for insert with check (student_id = (select auth.uid()) and public.my_role() = 'student');
+revoke update, delete on public.ait_mock from authenticated, anon;
+
+create or replace function public.ait_state3(sid uuid) returns jsonb language sql stable security definer set search_path = public as $$
+  select public.ait_state2(sid) || jsonb_build_object(
+    'mocks', coalesce((select jsonb_agg(jsonb_build_object('n', n, 'ok', ok, 'seconds', seconds, 'modules', modules, 'created_at', created_at) order by created_at)
+               from (select * from public.ait_mock where student_id = sid order by created_at desc limit 20) m), '[]'::jsonb))
+$$;
+revoke all on function public.ait_state3(uuid) from public, anon, authenticated;
+
+create or replace function public.ait_me() returns jsonb language sql stable security definer set search_path = public as $$
+  select public.ait_state3(auth.uid())
+$$;
+
+create or replace function public.ait_student(sid uuid) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare nm text;
+begin
+  if public.my_role() <> 'curator' then raise exception 'Тек мұғалім'; end if;
+  select display_name into nm from public.profiles where id = sid and curator_id = auth.uid();
+  if not found then raise exception 'Оқушы табылмады'; end if;
+  return public.ait_state3(sid) || jsonb_build_object('name', nm);
+end $$;
+grant execute on function public.ait_me(), public.ait_student(uuid) to authenticated;

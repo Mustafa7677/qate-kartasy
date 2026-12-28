@@ -5,6 +5,7 @@ import {
   aiAgreement, reviewQueue, taskStats, classPage, stateFromServer, bankFlags, guessOf,
   isDiag, diagItems, diagRounds, diagNext, diagGrowth, weekReport, reportText,
   assignProgress, assignCounts, assignSession, assignClass, wrongTasks, ASSIGN_N,
+  MOCK, mockItems, mockResult,
 } from './lib/core.js';
 import { CONTENT } from './content/index.js';
 import { UI } from './i18n.js';
@@ -46,8 +47,9 @@ async function makeReal() {
     // Оқушы: бүкіл тарих емес, серверде есептелген күй (ait_me)
     async mine() {
       const m = must(await sb.rpc('ait_me'));
-      return { state: stateFromServer(m), opens: (m.opens || []).slice().reverse(), diag: m.diag || [], assign: m.assign || [], wrong: m.wrong || [] };
+      return { state: stateFromServer(m), opens: (m.opens || []).slice().reverse(), diag: m.diag || [], assign: m.assign || [], wrong: m.wrong || [], mocks: m.mocks || [] };
     },
+    async saveMock(me, r) { must(await sb.from('ait_mock').insert({ student_id: me.id, n: r.n, ok: r.ok, seconds: r.seconds, modules: r.modules })); },
     // Мұғалімнің тапсырмалары
     async assignList() { return must(await sb.from('ait_assign').select('*').order('due', { ascending: false }).limit(50)); },
     async assignCreate(me, a) { must(await sb.from('ait_assign').insert({ curator_id: me.id, title: a.title, skills: a.skills, due: a.due })); },
@@ -55,7 +57,7 @@ async function makeReal() {
     // Мұғалім: өз оқушысының карточкасы
     async student(id) {
       const m = must(await sb.rpc('ait_student', { sid: id }));
-      return { name: m.name, state: stateFromServer(m), opens: m.opens || [], diag: m.diag || [] };
+      return { name: m.name, state: stateFromServer(m), opens: m.opens || [], diag: m.diag || [], mocks: m.mocks || [] };
     },
     // Жауаптар алдымен телефонда сақталады, интернет болғанда жіберіледі
     async saveAttempt(me, task, answer, correct) {
@@ -146,7 +148,13 @@ function makeDemo() {
         scores: ai, teacher_scores: teacher, review_status: status, confidence: r() < .3 ? 'low' : 'medium',
         result: { summary: '', criteria: o.rubric.map(c => ({ id: c.id, score: ai[c.id], max: c.max, feedback: '' })) }, created_at: new Date(now - r() * 6 * DAY).toISOString() });
     }
-    return { id: 's' + i, name: n + ' ' + 'ABDEKMNST'[i % 9] + '.', attempts, opens };
+    // Синтетикалық сынақ тесттер: 20 күн және 3 күн бұрын
+    const mocks = [20, 3].map((daysAgo, q) => {
+      const mods = Object.fromEntries(MODULES.filter(m => !m.draft).map(m => [m.id, Math.round(100 * Math.min(1, Math.max(0, ab[m.id] * (0.85 + 0.2 * q) + 0.1 * (r() - 0.5))) / (100 / 6)) * (100 / 6)]));
+      const okN = Object.values(mods).reduce((a, v) => a + Math.round(v * 6 / 100), 0);
+      return { n: 24, ok: okN, seconds: 1200 + Math.floor(r() * 500), modules: Object.fromEntries(Object.entries(mods).map(([k, v]) => [k, Math.round(v)])), created_at: new Date(now - daysAgo * DAY).toISOString() };
+    });
+    return { id: 's' + i, name: n + ' ' + 'ABDEKMNST'[i % 9] + '.', attempts, opens, mocks };
   });
   // Мұғалімнің тапсырмалары: демо мұғалім жасайды, демо оқушы сол браузерде көреді.
   const AKEY = 'ait.demo.assign.v1';
@@ -154,6 +162,8 @@ function makeDemo() {
     due: new Date(now + 2 * DAY).toISOString().slice(0, 10), created_at: new Date(now - 5 * DAY).toISOString() }];
   const loadA = () => { try { return JSON.parse(localStorage.getItem(AKEY)) || seedAssign(); } catch { return seedAssign(); } };
   const saveA = xs => localStorage.setItem(AKEY, JSON.stringify(xs));
+  const MKEY = 'ait.demo.mocks.v1';
+  const loadM = () => { try { return JSON.parse(localStorage.getItem(MKEY)) || []; } catch { return []; } };
   const weekOf = atts => { const xs = atts.filter(a => !isDiag(a.task_id) && +new Date(a.created_at) > Date.now() - 7 * DAY); return { n: xs.length, ok: xs.filter(a => a.correct).length }; };
   const stateOf = (atts, opens) => { const st = replay(atts, opens, CONTENT); st.week = weekOf(atts); return st; };
   const allOpens = () => [...load().opens.map(o => ({ ...o, name: demoName('student') })), ...syn.flatMap(s => s.opens)].sort((a, b) => b.created_at.localeCompare(a.created_at));
@@ -171,8 +181,9 @@ function makeDemo() {
       const today = new Date().toISOString().slice(0, 10);
       const assign = loadA().filter(a => a.due >= new Date(Date.now() - 7 * DAY).toISOString().slice(0, 10) || a.due >= today)
         .map(a => ({ ...a, counts: assignCounts(d.attempts, a, CONTENT) }));
-      return { state: stateOf(d.attempts, d.opens), opens: d.opens.slice(), diag: d.attempts.filter(a => isDiag(a.task_id)), assign, wrong: wrongTasks(d.attempts) };
+      return { state: stateOf(d.attempts, d.opens), opens: d.opens.slice(), diag: d.attempts.filter(a => isDiag(a.task_id)), assign, wrong: wrongTasks(d.attempts), mocks: loadM() };
     },
+    async saveMock(me, r) { localStorage.setItem(MKEY, JSON.stringify([...loadM(), { n: r.n, ok: r.ok, seconds: r.seconds, modules: r.modules, created_at: new Date().toISOString() }].slice(-20))); },
     async assignList() { return loadA().slice().sort((a, b) => b.due.localeCompare(a.due)); },
     async assignCreate(me, a) { saveA([{ ...a, id: 'a' + Date.now(), created_at: new Date().toISOString() }, ...loadA()]); },
     async assignProgress(id) {
@@ -181,9 +192,9 @@ function makeDemo() {
       return assignClass([{ id: 'me', name: demoName('student'), attempts: mine.attempts }, ...syn], a, CONTENT);
     },
     async student(id) {
-      if (id === 'me') { const d = load(); return { name: demoName('student'), state: stateOf(d.attempts, d.opens), opens: d.opens.slice(), diag: d.attempts.filter(a => isDiag(a.task_id)) }; }
+      if (id === 'me') { const d = load(); return { name: demoName('student'), state: stateOf(d.attempts, d.opens), opens: d.opens.slice(), diag: d.attempts.filter(a => isDiag(a.task_id)), mocks: loadM() }; }
       const s = syn.find(x => x.id === id);
-      return { name: s.name, state: stateOf(s.attempts, s.opens), opens: s.opens, diag: s.attempts.filter(a => isDiag(a.task_id)) };
+      return { name: s.name, state: stateOf(s.attempts, s.opens), opens: s.opens, diag: s.attempts.filter(a => isDiag(a.task_id)), mocks: s.mocks };
     },
     async saveAttempt(me, task, answer, correct) { const d = load(); d.attempts.push({ task_id: task.id, skill: task.skill, correct, created_at: new Date().toISOString() }); save(d); },
     async flush() {},
@@ -219,7 +230,7 @@ let api, me, state, hist;
 const readKey = () => 'ait.read.' + (me?.id || 'x');
 async function loadMine() {
   const m = await api.mine(me);
-  state = m.state; hist = { opens: m.opens, diag: m.diag || [], assign: m.assign || [], wrong: m.wrong || [] };
+  state = m.state; hist = { opens: m.opens, diag: m.diag || [], assign: m.assign || [], wrong: m.wrong || [], mocks: m.mocks || [] };
   for (const id of JSON.parse(localStorage.getItem(readKey()) || '[]')) markRead(state, id);
   api.flush(me).catch(() => {});
 }
@@ -329,6 +340,7 @@ VIEWS.today = async view => {
     <div class="prog"><div style="width:${pr.pct}%"></div></div><p class="note">${pr.pct}%</p><button data-asg="${esc(a.id)}">${t('doIt')}</button></section>`; }).join('');
   const wrong = hist.wrong.filter(id => TASK[id]);
   const mist = wrong.length ? `<section class="panel"><p class="kicker">${t('mistakes')} · ${wrong.length}</p><p>${t('mistakesText')}</p><button class="ghost" id="mk">${t('start')}</button></section>` : '';
+  const mockCard = `<section class="panel"><p class="kicker">${t('mockTitle')}</p><p>${t('mockText')}</p><button class="ghost" id="mt">${t('start')}</button></section>`;
   view.innerHTML = diagBanner() + cards + mist + `<div class="grid2">
     <section class="panel"><p class="kicker">${t('today20')}</p>
       <h2>${esc(L(SKILL[ses.target].name))}</h2>
@@ -336,8 +348,9 @@ VIEWS.today = async view => {
       <ol class="plan">${ses.items.map(it => `<li><b>${it.kind === 'lesson' ? t('lesson') : it.kind === 'open' ? t('open') : t('task')}</b> ${it.kind === 'lesson' ? esc(L(SKILL[it.skill].name)) : it.kind === 'task' ? esc(L(SKILL[TASK[it.id].skill].name)) + (it.review ? ` · ${t('review')}` : '') : esc(L(OPEN[it.id].prompt)).slice(0, 90) + '…'}</li>`).join('')}</ol>
       <button id="go">${t('start')}</button></section>
     <section class="panel"><div class="stats"><div><b>${streak(state)}</b><span>${t('streak')}</span></div><div><b>${mastered(state)}/${SKILLS.length}</b><span>${t('masteredN')}</span></div></div>
-      <div class="bars">${prof.map(m => bar(esc(L(MODULES.find(x => x.id === m.id).name)), m.score)).join('')}</div></section></div>`;
+      <div class="bars">${prof.map(m => bar(esc(L(MODULES.find(x => x.id === m.id).name)), m.score)).join('')}</div></section></div>` + mockCard;
   $('#go').onclick = () => runSession(ses.items);
+  $('#mt').onclick = () => runMock();
   $('#dg')?.addEventListener('click', startDiag);
   view.querySelectorAll('[data-asg]').forEach(b => b.onclick = () => { const a = hist.assign.find(x => x.id === b.dataset.asg); const items = assignSession(state, CONTENT, a, a.counts); if (items.length) runSession(items); });
   $('#mk')?.addEventListener('click', () => runSession(wrong.slice(0, 8).map(id => ({ kind: 'task', id }))));
@@ -388,16 +401,17 @@ function lessonView(view, skill, head, onDone) {
   $('#ok').onclick = onDone;
 }
 
-function taskView(view, task, head, onAnswer, onNext, { diag = false } = {}) {
+function taskView(view, task, head, onAnswer, onNext, { diag = false, mock = false } = {}) {
   const opts = task.opts ? (task.opts[lang] || task.opts.kk) : [];
   let body = '';
   if (task.type === 'single') body = opts.map((o, k) => `<label class="opt"><input type="radio" name="a" value="${k}"> ${esc(o)}</label>`).join('');
   if (task.type === 'multi') body = opts.map((o, k) => `<label class="opt"><input type="checkbox" name="a" value="${k}"> ${esc(o)}</label>`).join('');
   if (task.type === 'order') body = `<p class="note">${t('clickOrder')}</p>${opts.map((o, k) => `<button class="opt ordr ghost" data-k="${k}">${esc(o)}</button>`).join('')}<ol id="seq" class="seq"></ol><button class="ghost sm" id="rs">${t('reset')}</button>`;
   if (task.type === 'number') body = `<label>${t('yourAnswer')}<input id="num" inputmode="decimal" autocomplete="off">${task.unit ? `<small>${esc(task.unit)}</small>` : ''}</label>`;
-  view.innerHTML = `<section class="panel">${head}<p class="kicker">${diag ? t('diag') : t('task')} · ${esc(L(SKILL[task.skill].name))}</p>${diag && head.includes('>1 /') ? `<p class="note">${t('diagNote')}</p>` : ''}
+  view.innerHTML = `<section class="panel">${head}<p class="kicker">${mock ? t('mockTitle') + ' · ' + esc(L(MODULES.find(m => m.id === SKILL[task.skill].module).name)) : (diag ? t('diag') : t('task')) + ' · ' + esc(L(SKILL[task.skill].name))}</p>${diag && head.includes('>1 /') ? `<p class="note">${t('diagNote')}</p>` : ''}
     ${task.stim ? `<blockquote class="stim">${esc(L(task.stim))}</blockquote>` : ''}<h3>${esc(L(task.q))}</h3><div class="opts">${body}</div>
-    <div id="fb"></div><button id="ck">${t('check')}</button></section>`;
+    <div id="fb"></div><div class="row"><button id="ck">${mock ? t('next') : t('check')}</button>${mock ? `<button class="ghost" id="skp">${t('skip')}</button>` : ''}</div></section>`;
+  $('#skp')?.addEventListener('click', () => onNext());
   let seq = [];
   if (task.type === 'order') {
     const draw = () => { $('#seq').innerHTML = seq.map(k => `<li>${esc(opts[k])}</li>`).join(''); view.querySelectorAll('.ordr').forEach(b => b.disabled = seq.includes(+b.dataset.k)); };
@@ -413,7 +427,7 @@ function taskView(view, task, head, onAnswer, onNext, { diag = false } = {}) {
     if (answer === '' || (Array.isArray(answer) && !answer.length)) return;
     const correct = scoreClosed(task, answer);
     view.querySelectorAll('input,.ordr,#rs').forEach(x => x.disabled = true);
-    if (diag) { await onAnswer(answer, correct); return onNext(); }
+    if (diag || mock) { await onAnswer(answer, correct); return onNext(); }
     const key = task.type === 'number' ? `${task.ans}${task.unit ? ' ' + task.unit : ''}` : task.type === 'order' ? task.ans.map(k => opts[k]).join(' → ') : [].concat(task.ans).map(k => opts[k]).join('; ');
     $('#fb').innerHTML = `<div class="fb ${correct ? 'good' : 'bad'}"><b>${correct ? t('right') : t('wrong')}</b>${correct ? '' : `<p>${esc(key)}</p>`}<p>${esc(L(task.why))}</p></div>`;
     await onAnswer(answer, correct);
@@ -494,6 +508,64 @@ function diagSummary(view) {
   $('#home').onclick = () => { tab = 'today'; route(); };
 }
 
+let mockTimer = null;
+function runMock() {
+  const view = $('#view');
+  const items = mockItems(state, CONTENT, { seed: Date.now() % 100000 });
+  const answers = {};
+  const t0 = Date.now(), limit = MOCK.minutes * 60;
+  let i = 0, ended = false;
+  const left = () => Math.max(0, limit - Math.floor((Date.now() - t0) / 1000));
+  const clock = () => { const s = left(); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+  clearInterval(mockTimer);
+  // Оқушы тесттен басқа бетке кетсе, тест тоқтайды (нәтиже сақталмайды)
+  mockTimer = setInterval(() => { const el = $('#tm'); if (!el) { clearInterval(mockTimer); ended = true; return; } el.textContent = clock(); if (!left()) finish(); }, 1000);
+  const step = () => {
+    if (ended) return;
+    if (i >= items.length) return finish();
+    const tk = items[i];
+    const head = `<div class="row"><p class="kicker" style="margin:0">${i + 1} / ${items.length}</p><b id="tm" class="timer">${clock()}</b><button class="ghost sm" id="fin">${t('finish')}</button></div><div class="prog"><div style="width:${100 * i / items.length}%"></div></div>`;
+    taskView(view, tk, head, async (answer, correct) => {
+      answers[tk.id] = answer;
+      applyClosed(state, tk, correct);
+      if (state.week) { state.week.n++; if (correct) state.week.ok++; }
+      for (const a of hist.assign) if (a.skills.includes(tk.skill)) a.counts[tk.skill] = (a.counts[tk.skill] | 0) + 1;
+      hist.wrong = hist.wrong.filter(x => x !== tk.id); if (!correct) hist.wrong.unshift(tk.id);
+      api.saveAttempt(me, tk, answer, correct).catch(e => console.warn('saved offline', e));
+    }, () => { i++; step(); }, { mock: true });
+    $('#fin').onclick = () => finish();
+  };
+  const finish = async () => {
+    if (ended) return; ended = true; clearInterval(mockTimer);
+    const res = { ...mockResult(items, answers), seconds: Math.min(limit, Math.floor((Date.now() - t0) / 1000)) };
+    const row = { n: res.n, ok: res.ok, seconds: res.seconds, modules: res.modules, created_at: new Date().toISOString() };
+    let saveErr = '';
+    // Бірде-бір жауап болмаса, нәтиже сақталмайды
+    if (Object.keys(answers).length) { hist.mocks.push(row); try { await api.saveMock(me, row); } catch (e) { saveErr = e.message; } }
+    const prev = hist.mocks.length > 1 ? hist.mocks[hist.mocks.length - 2] : null;
+    const prevScore = prev ? Math.round(100 * prev.ok / prev.n) : null;
+    view.innerHTML = `<section class="panel"><h2>${t('mockDone')}</h2><p class="big">${res.ok} / ${res.n} · ${res.score}%</p>
+      ${prevScore != null ? `<p>${t('prevMock')}: ${prevScore}% (${res.score - prevScore >= 0 ? '+' : ''}${res.score - prevScore})</p>` : ''}
+      <p class="note">${t('timeUsed')}: ${Math.floor(res.seconds / 60)} ${t('minutes')} ${res.seconds % 60} c</p>
+      <div class="bars">${Object.entries(res.modules).map(([m, v]) => bar(modName(m), v)).join('')}</div>
+      ${saveErr ? `<p class="err">${esc(saveErr)}</p>` : ''}</section>
+      ${res.wrong.length ? `<section class="panel"><h2>${t('review_')}</h2>${res.wrong.map(id => { const tk = TASK[id]; const opts = tk.opts ? (tk.opts[lang] || tk.opts.kk) : [];
+        const key = tk.type === 'number' ? `${tk.ans}${tk.unit ? ' ' + tk.unit : ''}` : tk.type === 'order' ? tk.ans.map(k => opts[k]).join(' → ') : [].concat(tk.ans).map(k => opts[k]).join('; ');
+        return `<details class="skill"><summary><span>${esc(L(tk.q))}</span><span class="tag">${answers[id] === undefined ? t('skipped') : t('wrong')}</span></summary>${tk.stim ? `<blockquote class="stim">${esc(L(tk.stim))}</blockquote>` : ''}<p><b>${esc(key)}</b></p><p>${esc(L(tk.why))}</p></details>`; }).join('')}</section>` : ''}
+      <button id="home">${t('back')}</button>`;
+    $('#home').onclick = () => { tab = 'today'; route(); };
+  };
+  step();
+}
+
+function mockPanel(mocks = []) {
+  if (!mocks.length) return '';
+  const mods = MODULES.filter(m => !m.draft);
+  return `<section class="panel scroll"><h2>${t('mockTitle')}</h2><table class="tbl"><thead><tr><th></th>${mods.map(m => `<th>${modName(m.id)}</th>`).join('')}<th>${t('overall')}</th><th>${t('timeUsed')}</th></tr></thead><tbody>
+    ${mocks.slice().reverse().map(x => `<tr><td>${fmtDate(Date.parse(x.created_at))}</td>${mods.map(m => `<td>${x.modules?.[m.id] ?? '—'}${x.modules?.[m.id] != null ? '%' : ''}</td>`).join('')}<td><b>${Math.round(100 * x.ok / x.n)}%</b> <small class="note">${x.ok}/${x.n}</small></td><td>${Math.round(x.seconds / 60)} ${t('minutes')}</td></tr>`).join('')}
+    </tbody></table></section>`;
+}
+
 VIEWS.book = async view => {
   const isStu = me.role === 'student';
   view.innerHTML = MODULES.map(m => `<section class="panel"><h2>${esc(L(m.name))}${m.draft ? ` <small class="tag">${t('draft')}</small>` : ''}</h2><p>${esc(L(CONTENT.intro[m.id]))}</p>
@@ -514,7 +586,7 @@ VIEWS.profile = async view => {
   const due = dueSkills(state);
   const rounds = diagRounds(hist.diag, CONTENT);
   const rp = reportPanel(state, hist.opens, rounds, '');
-  view.innerHTML = `<div class="grid2">${rp.html}${diagPanel(rounds)}</div><div class="grid2"><section class="panel"><h2>${t('modules')}</h2><div class="bars">${profile(state).map(m => bar(esc(L(MODULES.find(x => x.id === m.id).name)), m.score)).join('')}</div>
+  view.innerHTML = `<div class="grid2">${rp.html}${diagPanel(rounds)}</div>${mockPanel(hist.mocks)}<div class="grid2"><section class="panel"><h2>${t('modules')}</h2><div class="bars">${profile(state).map(m => bar(esc(L(MODULES.find(x => x.id === m.id).name)), m.score)).join('')}</div>
       ${!DEMO && me.curator_id == null ? `<h3>${t('joinCode')}</h3><div class="row"><input id="jc" maxlength="12"><button id="jb" class="ghost">${t('join')}</button></div><p id="jm"></p>` : ''}</section>
     <section class="panel"><h2>${t('skills')}</h2><table class="tbl"><tbody>${SKILLS.map(s => { const st = skillStatus(s.id); return `<tr><td>${esc(L(s.name))}</td><td><span class="tag st-${st}">${t('status')[st]}</span></td><td>${pct(state.skills[s.id].p)}%</td></tr>`; }).join('')}</tbody></table>
       ${due.length ? `<p class="note">${t('status').due}: ${due.map(id => esc(L(SKILL[id].name))).join(', ')}</p>` : ''}</section></div>
@@ -553,7 +625,7 @@ async function studentCard(view, id) {
   const rp = reportPanel(s.state, s.opens, rounds, s.name);
   view.innerHTML = `<button class="ghost sm" id="bk">${t('backToClass')}</button>
     <section class="panel"><p class="kicker">${t('card')}</p><h2>${esc(s.name)}</h2><div class="bars">${profile(s.state).filter(m => !MODULES.find(x => x.id === m.id).draft).map(m => bar(modName(m.id), m.score)).join('')}</div></section>
-    <div class="grid2">${rp.html}${diagPanel(rounds)}</div>
+    <div class="grid2">${rp.html}${diagPanel(rounds)}</div>${mockPanel(s.mocks)}
     <section class="panel"><h2>${t('skills')}</h2><table class="tbl"><tbody>${SKILLS.filter(x => !MODULES.find(m => m.id === x.module).draft).sort((a, b) => s.state.skills[a.id].p - s.state.skills[b.id].p)
       .map(x => `<tr><td>${esc(L(x.name))}</td><td>${s.state.skills[x.id].n}</td><td style="color:${colOf(s.state.skills[x.id].p)}"><b>${pct(s.state.skills[x.id].p)}%</b></td></tr>`).join('')}</tbody></table></section>`;
   wireCopy(view, rp.text);

@@ -340,7 +340,7 @@ export function classView(students, content, now = Date.now()) {
     const last = Math.max(0, ...s.attempts.map(a => +new Date(a.created_at)), ...s.opens.map(o => +new Date(o.created_at)));
     return { id: s.id, name: s.name, profile: profile(st), mastered: mastered(st), idle: last ? Math.floor((now - last) / DAY) : null, state: st };
   });
-  const weak = SKILLS.map(sk => {
+  const weak = SKILLS.filter(sk => !MODULES.find(m => m.id === sk.module)?.draft).map(sk => {
     const xs = rows.map(r => r.state.skills[sk.id]).filter(x => x.n > 0);
     const low = xs.filter(x => x.p < 0.5).length;
     return { id: sk.id, low, of: xs.length };
@@ -520,4 +520,41 @@ export function wrongTasks(attempts = [], lim = 30) {
     if (!cur || t >= cur.t) last.set(a.task_id, { t, ok: !!a.correct });
   }
   return [...last.entries()].filter(([, v]) => !v.ok).sort((x, y) => y[1].t - x[1].t).slice(0, lim).map(([id]) => id);
+}
+
+/* ---------------- Сынақ тест ---------------- */
+// AIT ресми форматы әлі жарияланбаған: мұнда әр дайын модульден тең тапсырма, араласқан ретпен, уақытпен.
+export const MOCK = { perModule: 6, minutes: 30 };
+export function mockItems(state, content, { perModule = MOCK.perModule, seed = 1 } = {}) {
+  const r = (() => { let x = (seed % 2147483646) + 1; return () => (x = (x * 16807) % 2147483647) / 2147483647; })();
+  const out = [];
+  for (const m of MODULES.filter(m => !m.draft)) {
+    const skills = SKILLS.filter(s => s.module === m.id);
+    // Әр дағдыдан кезекпен, аз көргені бірінші; тең болса кездейсоқ
+    const pools = skills.map(s => content.tasks.filter(t => t.skill === s.id)
+      .map(t => ({ t, k: (state.seen[t.id] || 0) + r() * 0.5 })).sort((a, b) => a.k - b.k).map(x => x.t));
+    for (let i = 0; out.filter(t => SKILL[t.skill].module === m.id).length < perModule && i < 50; i++) {
+      const pool = pools[i % pools.length];
+      const t = pool.shift();
+      if (t) out.push(t);
+    }
+  }
+  for (let i = out.length - 1; i > 0; i--) { const j = Math.floor(r() * (i + 1)); [out[i], out[j]] = [out[j], out[i]]; }
+  return out;
+}
+// Нәтиже: жауап берілмегені қате саналады.
+export function mockResult(items, answers = {}) {
+  const mods = {};
+  let ok = 0;
+  for (const t of items) {
+    const m = SKILL[t.skill].module;
+    const x = mods[m] ||= { ok: 0, n: 0 };
+    x.n++;
+    if (answers[t.id] !== undefined && scoreClosed(t, answers[t.id])) { x.ok++; ok++; }
+  }
+  return {
+    n: items.length, ok, score: items.length ? Math.round(100 * ok / items.length) : 0,
+    modules: Object.fromEntries(Object.entries(mods).map(([m, v]) => [m, Math.round(100 * v.ok / v.n)])),
+    wrong: items.filter(t => !(answers[t.id] !== undefined && scoreClosed(t, answers[t.id]))).map(t => t.id),
+  };
 }
