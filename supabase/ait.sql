@@ -333,7 +333,7 @@ begin
               where p.curator_id = auth.uid() and o.review_status = 'needs_review'),
     'rows', coalesce((select jsonb_agg(to_jsonb(x)) from (
               select o.id, o.task_id, o.text, o.scores, o.confidence, o.created_at, p.display_name as name,
-                     o.revision_of, prev.text as prev_text, prev.scores as prev_scores
+                     o.revision_of, prev.text as prev_text, prev.scores as prev_scores, (o.result ->> 'copy')::numeric as copy
               from public.ait_open o join public.profiles p on p.id = o.student_id
               left join public.ait_open prev on prev.id = o.revision_of
               where p.curator_id = auth.uid() and o.review_status = 'needs_review'
@@ -671,3 +671,48 @@ begin
 end $$;
 revoke all on function public.ait_children(), public.ait_child(uuid) from public, anon;
 grant execute on function public.ait_children(), public.ait_child(uuid) to authenticated;
+
+-- =====================================================================
+-- 8-нұсқа: «бүгін кімге жазу керек» тізімі (мұғалім)
+-- Қайта іске қосуға қауіпсіз. core.js attention-пен бірдей.
+-- =====================================================================
+-- Себептер: idle — 4 күн және одан көп жаттықпаған (days = null: әлі бастамаған);
+-- assign — мерзімі бүгін–2 күн ішіндегі тапсырма аяқталмаған (ең жақыны);
+-- stuck — кемінде 4 жауаптан кейін дағды 30%-дан төмен (ең әлсізі, әзірлеудегі модульсіз).
+-- Реті: ұпай = idle 100 + күн, assign 50, stuck 10; кейін аты бойынша.
+create or replace function public.ait_attention(lim int default 7) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare me uuid := auth.uid();
+begin
+  if public.my_role() <> 'curator' then raise exception 'Тек мұғалім'; end if;
+  return (
+  with studs as (select id, display_name from public.profiles where curator_id = me and role = 'student'),
+  lastk as (select s.id, max(k.last) last from studs s left join public.ait_skill k on k.student_id = s.id group by s.id),
+  idle as (select id, case when last is null then null else floor(extract(epoch from (now() - last)) / 86400)::int end days
+           from lastk where last is null or last < now() - interval '4 days'),
+  stuck as (select distinct on (k.student_id) k.student_id id, k.skill, k.p
+            from public.ait_skill k join studs s on s.id = k.student_id
+            join public.ait_skills_meta m on m.id = k.skill and not m.draft
+            where k.n >= 4 and k.p < 0.3 order by k.student_id, k.p, k.skill),
+  asg as (select * from public.ait_assign a where a.curator_id = me and a.due between current_date and current_date + 2),
+  prog as (select s.id, a.id aid, a.title, a.due, a.skills, public.ait_assign_counts(s.id, a) c from studs s cross join asg a),
+  pend as (select distinct on (id) id, aid, title, due,
+                  (select sum(least(3, coalesce((c ->> x)::int, 0))) from unnest(skills) x)::int done, 3 * cardinality(skills) need
+           from prog order by id, due, title),
+  pend2 as (select * from pend where done < need),
+  flag as (
+    select s.id, s.display_name name,
+      (case when i.id is not null then 100 + coalesce(i.days, 0) else 0 end) + (case when p.id is not null then 50 else 0 end) + (case when k.id is not null then 10 else 0 end) score,
+      (select jsonb_agg(x order by o) from (values
+        (1, case when i.id is not null then jsonb_build_object('kind', 'idle', 'days', i.days) end),
+        (2, case when p.id is not null then jsonb_build_object('kind', 'assign', 'id', p.aid, 'title', p.title, 'due', p.due, 'done', p.done, 'need', p.need) end),
+        (3, case when k.id is not null then jsonb_build_object('kind', 'stuck', 'skill', k.skill, 'p', round(k.p::numeric, 2)) end)) v(o, x)
+        where x is not null) reasons
+    from studs s left join idle i on i.id = s.id left join pend2 p on p.id = s.id left join stuck k on k.id = s.id
+    where i.id is not null or p.id is not null or k.id is not null)
+  select jsonb_build_object('total', (select count(*) from flag),
+    'rows', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'name', name, 'reasons', reasons) order by score desc, name)
+                      from (select * from flag order by score desc, name limit least(greatest(lim, 1), 50)) z), '[]'::jsonb)));
+end $$;
+revoke all on function public.ait_attention(int) from public, anon;
+grant execute on function public.ait_attention(int) to authenticated;

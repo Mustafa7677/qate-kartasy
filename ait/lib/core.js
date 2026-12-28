@@ -635,3 +635,69 @@ export function schoolView(classes, content, now = Date.now()) {
   }).filter(w => w.of).sort((a, b) => b.low - a.low || a.id.localeCompare(b.id)).slice(0, 5);
   return { rows, students: all.length, active: all.filter(x => x.last >= now - 7 * DAY).length, weak };
 }
+
+/* ---------------- Мұғалім: бүгін кімге жазу керек (ait_attention-пен бірдей) ---------------- */
+export const ATTN = { idleDays: 4, stuckN: 4, stuckP: 0.3, dueDays: 2 };
+// students: [{ id, name, attempts, opens }], assigns: мұғалімнің тапсырмалары
+export function attention(students, assigns, content, { now = Date.now(), lim = 7 } = {}) {
+  const today = new Date(now).toISOString().slice(0, 10), until = new Date(now + ATTN.dueDays * DAY).toISOString().slice(0, 10);
+  const near = assigns.filter(a => a.due >= today && a.due <= until).sort((a, b) => a.due.localeCompare(b.due) || a.title.localeCompare(b.title));
+  const flagged = students.map(s => {
+    const st = replay(s.attempts || [], s.opens || [], content);
+    const last = Math.max(0, ...SKILLS.map(k => st.skills[k.id].last || 0));
+    const reasons = [];
+    let score = 0;
+    if (!last || last < now - ATTN.idleDays * DAY) {
+      const days = last ? Math.floor((now - last) / DAY) : null;
+      reasons.push({ kind: 'idle', days }); score += 100 + (days || 0);
+    }
+    for (const a of near) {
+      const p = assignProgress(a, assignCounts(s.attempts || [], a, content));
+      const done = p.per.reduce((x, q) => x + q.n, 0), need = p.per.length * ASSIGN_N;
+      if (done < need) { reasons.push({ kind: 'assign', id: a.id, title: a.title, due: a.due, done, need }); score += 50; }
+      break; // ең жақын тапсырма ғана
+    }
+    const stuck = SKILLS.filter(k => !MODULES.find(m => m.id === k.module)?.draft)
+      .filter(k => st.skills[k.id].n >= ATTN.stuckN && st.skills[k.id].p < ATTN.stuckP)
+      .sort((a, b) => st.skills[a.id].p - st.skills[b.id].p || a.id.localeCompare(b.id))[0];
+    if (stuck) { reasons.push({ kind: 'stuck', skill: stuck.id, p: Math.round(100 * st.skills[stuck.id].p) / 100 }); score += 10; }
+    return reasons.length ? { id: s.id, name: s.name, reasons, score } : null;
+  }).filter(Boolean).sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+  return { total: flagged.length, rows: flagged.slice(0, lim).map(({ score, ...r }) => r) };
+}
+
+// Мұғалімге дайын хабарлама (мұғалім өзі көшіріп жібереді)
+export function attentionText(row, lang = 'kk') {
+  const ru = lang === 'ru', first = String(row.name || '').split(' ')[0];
+  const dm = d => String(d).slice(8, 10) + '.' + String(d).slice(5, 7);
+  const parts = [ru ? `Привет, ${first}!` : `Сәлем, ${first}!`];
+  for (const r of row.reasons) {
+    if (r.kind === 'idle') parts.push(r.days == null
+      ? (ru ? 'Ты ещё не начал(а) занятия в «Ойле». Начни с диагностики, это 15 минут.' : '«Ойлада» әлі бастамадың. Диагностикадан баста, бар болғаны 15 минут.')
+      : (ru ? `Ты не занимался(-ась) в «Ойле» ${r.days} дн. 20 минут сегодня помогут не потерять результат.` : `«Ойлада» ${r.days} күн жаттықпадың. Бүгін 20 минут нәтижені сақтап қалуға көмектеседі.`));
+    if (r.kind === 'assign') parts.push(ru ? `До ${dm(r.due)} нужно закончить задание «${r.title}»: сделано ${r.done} из ${r.need}.` : `«${r.title}» тапсырмасын ${dm(r.due)} дейін аяқтау керек: ${r.need}-нің ${r.done}-і орындалды.`);
+    if (r.kind === 'stuck') parts.push(ru ? `Навык «${tr(SKILL[r.skill].name, lang)}» пока даётся трудно. Открой урок в учебнике и реши ещё 3 задачи, я посмотрю.` : `«${tr(SKILL[r.skill].name, lang)}» дағдысы әзірге қиын. Оқулықтағы сабақты ашып, тағы 3 тапсырма шығар, мен қараймын.`);
+  }
+  return parts.join(' ');
+}
+
+/* ---------------- Ашық жауап: үлгіден не шарттан көшіру ---------------- */
+// Жауаптағы 5 сөзден тұратын тізбектердің қанша бөлігі дереккөздерде (шарт, тапсырма, үлгілер, бағдар) бар.
+const grams = (s, n = 5) => {
+  const w = (String(s || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || []);
+  const out = new Set();
+  for (let i = 0; i + n <= w.length; i++) out.add(w.slice(i, i + n).join(' '));
+  return out;
+};
+export const COPY_FLAG = 0.5;
+export function copyScore(text, task) {
+  const mine = grams(text);
+  if (mine.size < 6) return 0; // тым қысқа: бағаламаймыз
+  const src = new Set();
+  const add = o => { if (!o) return; for (const v of (typeof o === 'object' ? Object.values(o) : [o])) for (const g of grams(v)) src.add(g); };
+  add(task.stim); add(task.prompt); add(task.key);
+  for (const a of Object.values(task.anchors || {})) { add(a.full); add(a.part); }
+  let hit = 0;
+  for (const g of mine) if (src.has(g)) hit++;
+  return Math.round(100 * hit / mine.size) / 100;
+}

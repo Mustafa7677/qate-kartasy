@@ -403,3 +403,34 @@ test('SQL: әдіскердің мектеп есебі core.js schoolView-ме�
   await assert.rejects(as(db, T1, 'select ait_child($1)', [S[2]]));
   assert.deepEqual((await as(db, P2, 'select ait_children() as k'))[0].k, []);
 });
+
+test('SQL: «кімге жазу» тізімі core.js attention-пен бірдей және тек өз оқушылары', async () => {
+  const db = await makeDb();
+  const T = uid(1), T2 = uid(2);
+  const S = Array.from({ length: 6 }, (_, i) => uid(100 + i));
+  await users(db, [[T, 'curator', 'T'], [T2, 'curator', 'T2'], ...S.map((id, i) => [id, 'student', 'S' + i])]);
+  await db.query('update profiles set curator_id = $1 where id = any($2)', [T, S]);
+  const now = Date.now(), H = 3600000;
+  const pool = sk => CONTENT.tasks.filter(t => t.skill === sk);
+  const plan = [
+    [...pool('ct.assume').slice(0, 3).map((t, i) => [t, now - 30 * H + i * 1000, true])],                        // бәрі жақсы
+    [[pool('ct.claim')[0], now - 6 * 24 * H - 5 * H, true]],                                                      // 6 күн
+    [],                                                                                                            // бастамаған
+    [...pool('qd.corr'), ...pool('qd.corr')].slice(0, 6).map((t, i) => [t, now - 30 * H + i * 1000, false]),      // тұрып қалған
+    [[pool('ct.assume')[0], now - 30 * H, true], [pool('rc.source')[0], now - 30 * H + 1000, true]],              // тапсырма ішінара
+    [[pool('aw.thesis')[0], now - 10 * 24 * H - 5 * H, false]],                                                   // 10 күн
+  ];
+  for (let i = 0; i < S.length; i++) for (const [tk, t, ok] of plan[i])
+    await db.query('insert into ait_attempts(student_id, task_id, skill, correct, guess, created_at) values ($1,$2,$3,$4,$5,$6)', [S[i], tk.id, tk.skill, ok, C.guessOf(tk), new Date(t).toISOString()]);
+  const due = new Date(now + 24 * H).toISOString().slice(0, 10);
+  const created = new Date(now - 3 * 24 * H).toISOString();
+  const aid = (await as(db, T, 'insert into ait_assign(curator_id, title, skills, due, created_at) values ($1, $2, $3, $4, $5) returning id', [T, 'Болжам', ['ct.assume'], due, created]))[0].id;
+  await as(db, T, 'insert into ait_assign(curator_id, title, skills, due, created_at) values ($1, $2, $3, $4, $5)', [T, 'Кейін', ['qd.corr'], new Date(now + 20 * 24 * H).toISOString().slice(0, 10), created]);
+  const got = (await as(db, T, 'select ait_attention(7) as a'))[0].a;
+  const studs = S.map((id, i) => ({ id, name: 'S' + i, attempts: plan[i].map(([tk, t, ok]) => ({ task_id: tk.id, skill: tk.skill, correct: ok, created_at: new Date(t).toISOString() })) }));
+  const want = C.attention(studs, [{ id: aid, title: 'Болжам', skills: ['ct.assume'], due, created_at: created }], CONTENT, { now: Date.now() });
+  assert.equal(want.total, 5);
+  assert.deepEqual(got, want);
+  assert.deepEqual((await as(db, T2, 'select ait_attention(7) as a'))[0].a, { total: 0, rows: [] });
+  await assert.rejects(as(db, S[0], 'select ait_attention(7)'));
+});

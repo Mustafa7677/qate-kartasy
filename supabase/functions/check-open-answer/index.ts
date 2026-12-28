@@ -6,7 +6,7 @@
 import Anthropic from "npm:@anthropic-ai/sdk@1.25.0";
 import { jsonSchemaOutputFormat } from "npm:@anthropic-ai/sdk@1.25.0/helpers/json-schema";
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { tr, words, sanitizeOpenResult, SKILL } from "./core.js";
+import { tr, words, sanitizeOpenResult, SKILL, copyScore, COPY_FLAG } from "./core.js";
 import { OPEN } from "./open.js";
 
 const MODEL = Deno.env.get("CLAUDE_MODEL") || "claude-opus-5-6";
@@ -146,13 +146,15 @@ Deno.serve(async (req) => {
   if (msg.stop_reason !== "end_turn") return json({ error: msg.stop_reason === "refusal" ? "AI declined" : "AI result incomplete" }, 422);
   let parsed: any;
   try { parsed = JSON.parse(lastText(msg) || ""); } catch { return json({ error: "AI result unreadable" }, 422); }
-  const result = sanitizeOpenResult(parsed, task);
+  const result: any = sanitizeOpenResult(parsed, task);
+  // Шарттан не үлгіден көшірілген болса, мұғалім тексереді
+  result.copy = copyScore(text, task);
   const scores = Object.fromEntries(result.criteria.map((c: any) => [c.id, c.score]));
 
   const { data: row, error } = await admin.from("ait_open").insert({
     student_id: me.id, task_id: task.id, lang, text, result, scores, confidence: result.confidence,
     skills: task.skills, max_total: result.max, revision_of: revisionOf,
-    review_status: result.confidence === "low" || Math.random() < REVIEW_SAMPLE ? "needs_review" : "auto",
+    review_status: result.confidence === "low" || result.copy >= COPY_FLAG || Math.random() < REVIEW_SAMPLE ? "needs_review" : "auto",
     model: msg.model, input_tokens: msg.usage?.input_tokens, output_tokens: msg.usage?.output_tokens,
   }).select().single();
   if (error) { console.error("insert", error); return json({ error: "Save failed" }, 500); }
