@@ -1,6 +1,6 @@
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from '../config.js';
 import {
-  tr, MODULES, SKILLS, SKILL, scoreClosed, initState, applyClosed, applyOpen, markRead, unlocked, dueSkills,
+  tr, MODULES, SKILLS, SKILL, scoreClosed, missNotes, initState, applyClosed, applyOpen, markRead, unlocked, dueSkills,
   buildSession, profile, mastered, streak, replay, sanitizeOpenResult, words, demoCheckOpen, fractionOf, maxOf,
   aiAgreement, reviewQueue, taskStats, classPage, stateFromServer, bankFlags, guessOf,
   isDiag, diagItems, diagRounds, diagNext, diagGrowth, weekReport, reportText,
@@ -500,7 +500,7 @@ function taskView(view, task, head, onAnswer, onNext, { diag = false, mock = fal
     view.querySelectorAll('input,.ordr,#rs').forEach(x => x.disabled = true);
     if (diag || mock) { await onAnswer(answer, correct); return onNext(); }
     const key = task.type === 'number' ? `${task.ans}${task.unit ? ' ' + task.unit : ''}` : task.type === 'order' ? task.ans.map(k => opts[k]).join(' → ') : [].concat(task.ans).map(k => opts[k]).join('; ');
-    $('#fb').innerHTML = `<div class="fb ${correct ? 'good' : 'bad'}"><b>${correct ? t('right') : t('wrong')}</b>${correct ? '' : `<p>${esc(key)}</p>`}<p>${esc(L(task.why))}</p></div>`;
+    $('#fb').innerHTML = `<div class="fb ${correct ? 'good' : 'bad'}"><b>${correct ? t('right') : t('wrong')}</b>${correct ? '' : `<p>${esc(key)}</p>${missHtml(task, answer)}`}<p>${esc(L(task.why))}</p></div>`;
     await onAnswer(answer, correct);
     const b = $('#ck'); b.textContent = t('next'); b.onclick = onNext;
   };
@@ -643,7 +643,7 @@ function runMock() {
       ${saveErr ? `<p class="err" role="alert">${esc(saveErr)}</p>` : ''}</section>
       ${res.wrong.length ? `<section class="panel"><h2>${t('review_')}</h2>${res.wrong.map(id => { const tk = TASK[id]; const opts = tk.opts ? (tk.opts[lang] || tk.opts.kk) : [];
         const key = tk.type === 'number' ? `${tk.ans}${tk.unit ? ' ' + tk.unit : ''}` : tk.type === 'order' ? tk.ans.map(k => opts[k]).join(' → ') : [].concat(tk.ans).map(k => opts[k]).join('; ');
-        return `<details class="skill"><summary><span>${esc(L(tk.q))}</span><span class="tag">${answers[id] === undefined ? t('skipped') : t('wrong')}</span></summary>${tk.stim ? `<blockquote class="stim">${esc(L(tk.stim))}</blockquote>` : ''}<p><b>${esc(key)}</b></p><p>${esc(L(tk.why))}</p></details>`; }).join('')}</section>` : ''}
+        return `<details class="skill"><summary><span>${esc(L(tk.q))}</span><span class="tag">${answers[id] === undefined ? t('skipped') : t('wrong')}</span></summary>${tk.stim ? `<blockquote class="stim">${esc(L(tk.stim))}</blockquote>` : ''}<p><b>${esc(key)}</b></p>${answers[id] === undefined ? '' : missHtml(tk, answers[id])}<p>${esc(L(tk.why))}</p></details>`; }).join('')}</section>` : ''}
       <button id="home">${t('back')}</button>`;
     $('#home').onclick = () => { tab = 'today'; route(); };
   };
@@ -913,6 +913,9 @@ VIEWS.school = async view => {
 };
 
 // Банк сапасы: жауапты мағынасын оқымай табуға бола ма (CI-дегі tests/bank.test.mjs-пен бірдей шектер)
+// Таңдалған қате нұсқаның талдауы
+const missHtml = (task, answer) => missNotes(task, answer, lang).map(m => `<p class="miss"><b>${t('yourPick')}:</b> «${esc(m.opt)}». ${esc(m.text)}</p>`).join('');
+
 let qCache = null;
 function qualityPanel() {
   const r = (qCache ||= auditBank(CONTENT, { runs: 100 }))[lang], ps = qCache.perSkill;

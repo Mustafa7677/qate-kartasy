@@ -19,12 +19,14 @@ export function balance(tasks) {
     if (t.type === 'single') {
       const to = target.get(t.id), from = t.ans;
       if (to === from) return t;
-      return { ...t, ans: to, opts: { kk: move(t.opts.kk, from, to), ru: move(t.opts.ru, from, to) } };
+      return { ...t, ans: to, opts: { kk: move(t.opts.kk, from, to), ru: move(t.opts.ru, from, to) },
+        ...(t.miss ? { miss: { kk: move(t.miss.kk, from, to), ru: move(t.miss.ru, from, to) } } : {}) };
     }
     if (t.type === 'multi') {
       const n = t.opts.kk.length, k = hash(t.id) % n;
       if (!k) return t;
-      return { ...t, ans: t.ans.map(i => (i + k) % n).sort((a, b) => a - b), opts: { kk: rot(t.opts.kk, k), ru: rot(t.opts.ru, k) } };
+      return { ...t, ans: t.ans.map(i => (i + k) % n).sort((a, b) => a - b), opts: { kk: rot(t.opts.kk, k), ru: rot(t.opts.ru, k) },
+        ...(t.miss ? { miss: { kk: rot(t.miss.kk, k), ru: rot(t.miss.ru, k) } } : {}) };
     }
     return t;
   });
