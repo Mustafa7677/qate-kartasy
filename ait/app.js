@@ -8,6 +8,7 @@ import {
   MOCK, mockItems, mockResult, classGrowth, schoolView, attention, attentionText, copyScore, COPY_FLAG, toCSV,
 } from './lib/core.js';
 import { CONTENT } from './content/index.js';
+import { lessonPlan } from './lib/plan.js';
 import { UI } from './i18n.js';
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -291,12 +292,12 @@ function header() {
   const langBtns = ['kk', 'ru'].map(l => `<button class="ghost sm${l === lang ? ' on' : ''}" data-lang="${l}">${l === 'kk' ? 'ҚАЗ' : 'РУС'}</button>`).join('');
   $('#who').innerHTML = `${langBtns}${me ? `<span>${esc(me.display_name || '')} · ${esc(t(me.role))}</span><button class="ghost sm" id="out">${t('signOut')}</button>` : ''}`;
   $('#who').querySelectorAll('[data-lang]').forEach(b => b.onclick = () => { lang = b.dataset.lang; localStorage.setItem('ait.lang', lang); route(); });
-  $('#out')?.addEventListener('click', async () => { await api.signOut(); me = null; route(); });
+  $('#out')?.addEventListener('click', async () => { await api.signOut(); me = null; tab = null; route(); });
 }
 
 const TABS = {
   student: ['today', 'book', 'profile'],
-  curator: ['klass', 'assign', 'queue', 'accuracy'],
+  curator: ['klass', 'assign', 'book', 'queue', 'accuracy'],
   methodist: ['school', 'bank', 'book'],
   parent: ['child'],
 };
@@ -642,8 +643,9 @@ VIEWS.book = async view => {
       const st = isStu ? skillStatus(s.id) : null;
       return `<details class="skill"><summary><span>${esc(L(s.name))}</span>${isStu ? `<span class="tag st-${st}">${t('status')[st]} · ${pct(state.skills[s.id].p)}%</span>` : ''}</summary>
         ${(LESSON[s.id].body[lang] || LESSON[s.id].body.kk).map(p => `<p>${esc(p)}</p>`).join('')}<div class="example"><b>${t('example')}</b><p>${esc(L(LESSON[s.id].example))}</p></div>
-        ${isStu ? (st === 'lock' ? `<p class="note">${t('locked')}${s.pre.map(p => esc(L(SKILL[p].name))).join(', ')}</p>` : `<button class="ghost sm" data-practice="${s.id}">${t('practice')}</button>`) : `<p class="note">${CONTENT.tasks.filter(x => x.skill === s.id).length} ${lang === 'ru' ? 'задач' : 'тапсырма'}</p>`}
+        ${isStu ? (st === 'lock' ? `<p class="note">${t('locked')}${s.pre.map(p => esc(L(SKILL[p].name))).join(', ')}</p>` : `<button class="ghost sm" data-practice="${s.id}">${t('practice')}</button>`) : `<p class="note">${CONTENT.tasks.filter(x => x.skill === s.id).length} ${lang === 'ru' ? 'задач' : 'тапсырма'}</p>${me.role === 'curator' ? `<button class="ghost sm" data-plan="${s.id}">${t('planTitle')}</button>` : ''}`}
       </details>`; }).join('')}</section>`).join('');
+  view.querySelectorAll('[data-plan]').forEach(b => b.onclick = () => planView(view, b.dataset.plan, () => VIEWS.book(view)));
   view.querySelectorAll('[data-practice]').forEach(b => b.onclick = () => {
     const id = b.dataset.practice;
     const ts = CONTENT.tasks.filter(x => x.skill === id).sort((a, c) => (state.seen[a.id] || 0) - (state.seen[c.id] || 0));
@@ -708,7 +710,7 @@ VIEWS.klass = async view => {
   const now = Date.now();
   const idle = r => r.last ? Math.floor((now - r.last) / DAY) : null;
   view.innerHTML = `<div class="row noprint">${!DEMO && me.join_code ? `<p class="note" style="margin:0">${t('yourCode')}: <b>${esc(me.join_code)}</b></p>` : ''}<button class="ghost sm" id="xcsv">${t('exportCsv')}</button></div>
-    <section class="panel"><h2>${t('weakest')}</h2>${k.weak.length ? `<div class="bars">${k.weak.map(w => `<div class="b"><span>${esc(L(SKILL[w.id].name))}</span><div class="t"><div class="f" style="width:${Math.round(100 * w.low / w.of)}%;background:var(--c4)"></div></div><b>${w.low}/${w.of}</b></div>`).join('')}</div><p class="note">${t('lowOf')}</p>` : `<p class="note">${t('empty')}</p>`}</section>
+    <section class="panel"><h2>${t('weakest')}</h2>${k.weak.length ? `<div class="bars">${k.weak.map(w => `<div class="b"><span><button class="link" data-plan="${w.id}" title="${t('planTitle')}">${esc(L(SKILL[w.id].name))}</button></span><div class="t"><div class="f" style="width:${Math.round(100 * w.low / w.of)}%;background:var(--c4)"></div></div><b>${w.low}/${w.of}</b></div>`).join('')}</div><p class="note">${t('lowOf')} · ${t('planHint')}</p>` : `<p class="note">${t('empty')}</p>`}</section>
     ${at ? attentionPanel(at) : ''}
     ${g ? growthPanel(g) : ''}
     <section class="panel scroll"><div class="row"><input id="ks" type="search" aria-label="${t('search')}" placeholder="${t('search')}" value="${esc(kq)}" style="max-width:320px"><span class="note">${t('shown')} ${k.total ? koff + 1 : 0}–${koff + k.rows.length} ${t('of')} ${k.total}</span></div>
@@ -719,6 +721,7 @@ VIEWS.klass = async view => {
   let timer;
   $('#ks').oninput = e => { clearTimeout(timer); timer = setTimeout(() => { kq = e.target.value.trim(); koff = 0; VIEWS.klass(view).then(() => { const i = $('#ks'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }); }, 300); };
   view.querySelectorAll('[data-sid]').forEach(b => b.onclick = () => studentCard(view, b.dataset.sid));
+  view.querySelectorAll('[data-plan]').forEach(b => b.onclick = () => planView(view, b.dataset.plan, () => VIEWS.klass(view)));
   $('#xcsv').onclick = () => exportClass().catch(e => alert(e.message));
   view.querySelectorAll('[data-give]').forEach(b => b.onclick = async () => {
     const r = at.rows[+b.dataset.give], sk = r.reasons.find(x => x.kind === 'stuck').skill;
@@ -734,6 +737,37 @@ VIEWS.klass = async view => {
   $('#kp').onclick = () => { koff = Math.max(0, koff - PAGE); VIEWS.klass(view); };
   $('#kn').onclick = () => { koff += PAGE; VIEWS.klass(view); };
 };
+
+/* Сабақ жоспары: әлсіз дағды бойынша мұғалімге дайын сабақ */
+function planTaskHtml(tk, i) {
+  const opts = tk.opts.length ? `<ol type="A">${tk.opts.map(o => `<li>${esc(o)}</li>`).join('')}</ol>` : '';
+  return `<div class="ptask"><p><b>${i + 1}.</b> ${esc(tk.q)}</p>${tk.stim ? `<blockquote class="stim">${esc(tk.stim)}</blockquote>` : ''}${opts}
+    <p class="note"><b>${t('planKey')}:</b> ${esc(tk.key)}. ${esc(tk.why)}</p></div>`;
+}
+function planView(view, skillId, back) {
+  const p = lessonPlan(skillId, CONTENT, lang);
+  if (!p) return;
+  const st = Object.fromEntries(p.steps.map(s => [s.kind, s]));
+  const head = k => `<h3>${t('plan_' + k)} · ${st[k].min} ${t('minutes')}</h3>`;
+  const ex = st.exit;
+  const exit = !ex ? '' : ex.open ? `${head('exit')}${ex.open.stim ? `<blockquote class="stim">${esc(ex.open.stim)}</blockquote>` : ''}<p><b>${esc(ex.open.prompt)}</b></p>
+      <p class="note">${ex.open.words[0]}–${ex.open.words[1]} ${t('words')}</p><table class="tbl"><tbody>${ex.open.rubric.map(c => `<tr><td><b>${esc(c.name)}</b><br><small class="note">${esc(c.desc)}</small></td><td>${c.max}</td></tr>`).join('')}</tbody></table>`
+    : `${head('exit')}${planTaskHtml(ex.task, 0)}`;
+  view.innerHTML = `<div class="row noprint"><button class="ghost sm" id="bk">${t('planBack')}</button><button class="ghost sm" id="pr">${t('print')}</button><button class="sm" id="pa">${t('planAssign')}</button></div>
+    <section class="panel plan"><p class="kicker">${t('planTitle')} · ${p.minutes} ${t('minutes')}</p><h2>${esc(L(SKILL[skillId].name))}</h2>
+      ${head('warm')}<div class="example"><p>${esc(st.warm.example)}</p></div>
+      ${head('explain')}${st.explain.body.map(x => `<p>${esc(x)}</p>`).join('')}
+      ${head('practice')}${st.practice.tasks.map(planTaskHtml).join('')}
+      ${exit}<p class="note">${t('planNote')}</p></section>`;
+  $('#bk').onclick = back; window.scrollTo(0, 0);
+  $('#pr').onclick = () => window.print();
+  $('#pa').onclick = async e => {
+    const b = e.currentTarget, due = new Date(Date.now() + 7 * DAY).toISOString().slice(0, 10);
+    b.disabled = true;
+    try { await api.assignCreate(me, { title: L(SKILL[skillId].name), due, skills: [skillId] }); b.textContent = t('planAssigned'); }
+    catch (err) { b.disabled = false; b.insertAdjacentHTML('afterend', `<span class="err" role="alert">${esc(err.message)}</span>`); }
+  };
+}
 
 async function studentCard(view, id, { load = x => api.student(x), back = () => VIEWS.klass(view) } = {}) {
   const s = await load(id);
