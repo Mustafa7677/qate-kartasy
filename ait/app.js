@@ -59,14 +59,14 @@ async function makeReal() {
     // Мұғалім: өз оқушысының карточкасы
     async student(id) {
       const m = must(await sb.rpc('ait_student', { sid: id }));
-      return { name: m.name, state: stateFromServer(m), opens: m.opens || [], diag: m.diag || [], mocks: m.mocks || [] };
+      return { name: m.name, state: stateFromServer(m), opens: m.opens || [], diag: m.diag || [], mocks: m.mocks || [], fix: m.fix || null };
     },
     // Ата-ана: байланысқан балалар және баланың карточкасы
     async children() { return must(await sb.rpc('ait_children')) || []; },
     async linkParent(code) { return must(await sb.rpc('link_parent', { code })); },
     async child(id) {
       const m = must(await sb.rpc('ait_child', { sid: id }));
-      return { name: m.name, state: stateFromServer(m), opens: m.opens || [], diag: m.diag || [], mocks: m.mocks || [] };
+      return { name: m.name, state: stateFromServer(m), opens: m.opens || [], diag: m.diag || [], mocks: m.mocks || [], fix: m.fix || null };
     },
     // Әдіскер: мектеп есебі
     async school() { return must(await sb.rpc('ait_school', { na: diagItems(CONTENT, 'A').length, nb: diagItems(CONTENT, 'B').length })); },
@@ -220,9 +220,9 @@ function makeDemo() {
       return schoolView(classes, CONTENT);
     },
     async student(id) {
-      if (id === 'me') { const d = load(); return { name: demoName('student'), state: stateOf(d.attempts, d.opens), opens: d.opens.slice(), diag: d.attempts.filter(a => isDiag(a.task_id)), mocks: loadM() }; }
+      if (id === 'me') { const d = load(); return { name: demoName('student'), state: stateOf(d.attempts, d.opens), opens: d.opens.slice(), diag: d.attempts.filter(a => isDiag(a.task_id)), mocks: loadM(), fix: fixChecks(d.attempts, CONTENT) }; }
       const s = syn.find(x => x.id === id);
-      return { name: s.name, state: stateOf(s.attempts, s.opens), opens: s.opens, diag: s.attempts.filter(a => isDiag(a.task_id)), mocks: s.mocks };
+      return { name: s.name, state: stateOf(s.attempts, s.opens), opens: s.opens, diag: s.attempts.filter(a => isDiag(a.task_id)), mocks: s.mocks, fix: fixChecks(s.attempts, CONTENT) };
     },
     async saveAttempt(me, task, answer, correct) { const d = load(); d.attempts.push({ task_id: task.id, skill: task.skill, correct, created_at: new Date().toISOString() }); save(d); },
     async flush() {},
@@ -571,11 +571,12 @@ function diagPanel(rounds) {
     </tbody></table>${done.length === 1 ? `<p class="note">${t('diagControlText')}</p>` : ''}</section>`;
 }
 
-function reportPanel(st, opens, rounds, name) {
-  const rep = weekReport(st, { opens, rounds, content: CONTENT });
+function reportPanel(st, opens, rounds, name, fix = null) {
+  const rep = weekReport(st, { opens, rounds, content: CONTENT, fix });
   const text = reportText(rep, lang, name);
   const html = `<section class="panel"><h2>${t('weekReport')}</h2>
     <div class="stats"><div><b>${rep.days}/7</b><span>${t('daysActive')}</span></div><div><b>${rep.tasks}</b><span>${t('tasksWeek')}${rep.accuracy != null ? ` · ${rep.accuracy}% ${t('accW')}` : ''}</span></div><div><b>${rep.mastered}/${rep.of}</b><span>${t('masteredN')}</span></div>${rep.openAvg != null ? `<div><b>${rep.openAvg}%</b><span>${t('openAvg')}</span></div>` : ''}</div>
+    ${rep.fix ? `<p class="note"><b>${t('fixTitle')}:</b> ${t('fixWeek').replace('{f}', rep.fix.fixed).replace('{a}', rep.fix.again).replace('{o}', rep.fix.open)}</p>` : ''}
     ${rep.focus.length ? `<p><b>${t('nextFocus')}:</b> ${rep.focus.map(id => esc(L(SKILL[id].name))).join(', ')}</p>` : ''}
     <pre class="rtext">${esc(text)}</pre><button class="ghost sm cp">${t('copyText')}</button></section>`;
   return { html, text };
@@ -676,7 +677,7 @@ VIEWS.book = async view => {
 VIEWS.profile = async view => {
   const due = dueSkills(state);
   const rounds = diagRounds(hist.diag, CONTENT);
-  const rp = reportPanel(state, hist.opens, rounds, '');
+  const rp = reportPanel(state, hist.opens, rounds, '', hist.fix);
   view.innerHTML = `<div class="grid2">${rp.html}${diagPanel(rounds)}</div>${mockPanel(hist.mocks)}<div class="grid2"><section class="panel"><h2>${t('modules')}</h2><div class="bars">${profile(state).map(m => bar(esc(L(MODULES.find(x => x.id === m.id).name)), m.score)).join('')}</div>
       <h3>${t('parentCode')}</h3><p><b>${esc(DEMO ? 'DEMO-P7' : me.parent_code || '—')}</b></p><p class="note">${t('parentCodeNote')}</p>
       ${!DEMO && me.curator_id == null ? `<h3>${t('joinCode')}</h3><div class="row"><input id="jc" maxlength="12" aria-label="${t('joinCode')}"><button id="jb" class="ghost">${t('join')}</button></div><p id="jm" aria-live="polite"></p>` : ''}</section>
@@ -806,7 +807,7 @@ function planView(view, skillId, back) {
 async function studentCard(view, id, { load = x => api.student(x), back = () => VIEWS.klass(view) } = {}) {
   const s = await load(id);
   const rounds = diagRounds(s.diag, CONTENT);
-  const rp = reportPanel(s.state, s.opens, rounds, s.name);
+  const rp = reportPanel(s.state, s.opens, rounds, s.name, s.fix || null);
   view.innerHTML = `<div class="row noprint">${back ? `<button class="ghost sm" id="bk">${t('backToClass')}</button>` : ''}<button class="ghost sm" id="pr">${t('print')}</button></div>
     <section class="panel"><p class="kicker">${t('card')}</p><h2>${esc(s.name)}</h2><div class="bars">${profile(s.state).filter(m => !MODULES.find(x => x.id === m.id).draft).map(m => bar(modName(m.id), m.score)).join('')}</div></section>
     <div class="grid2">${rp.html}${diagPanel(rounds)}</div>${mockPanel(s.mocks)}

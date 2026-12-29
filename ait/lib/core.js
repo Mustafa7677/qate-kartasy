@@ -437,7 +437,7 @@ export function diagGrowth(rounds) {
 }
 
 /* ---------------- Апталық есеп (оқушы, ата-ана, мұғалім) ---------------- */
-export function weekReport(state, { opens = [], rounds = [], now = Date.now(), content } = {}) {
+export function weekReport(state, { opens = [], rounds = [], now = Date.now(), content, fix = null } = {}) {
   const since = now - 7 * DAY;
   // Соңғы 7 күнтізбелік күн: бүгін және алдыңғы 6 күн (бұрын 8 күн саналып, «8/7» шығатын)
   const from = new Date(now - 6 * DAY).toISOString().slice(0, 10), to = new Date(now).toISOString().slice(0, 10);
@@ -453,6 +453,9 @@ export function weekReport(state, { opens = [], rounds = [], now = Date.now(), c
     days, tasks: week.n, accuracy: week.n ? Math.round(100 * week.ok / week.n) : null,
     opens: ow.length, openAvg, mastered: strong.length, of: SKILLS.length,
     modules: profile(state), focus, due: dueSkills(state, now).length, growth: diagGrowth(rounds),
+    // Соңғы 7 күнде 7-күнгі тексерістен өткен және қайта қателескен қателер (fixChecks нәтижесі берілсе)
+    fix: fix ? { fixed: fix.closed.filter(c => c.status === 'fixed' && c.at >= since && c.at <= now).length,
+      again: fix.closed.filter(c => c.status === 'again' && c.at >= since && c.at <= now).length, open: fix.open.length } : null,
   };
 }
 
@@ -470,6 +473,8 @@ export function reportText(rep, lang = 'kk', name = '') {
     .map(m => `${N(MODULES.find(x => x.id === m.id).name)} ${m.score}%`).join('; ') + '.');
   if (rep.growth) lines.push(ru ? `Диагностика: ${rep.growth.before}% → ${rep.growth.after}% (${rep.growth.delta >= 0 ? '+' : ''}${rep.growth.delta}).`
     : `Диагностика: ${rep.growth.before}% → ${rep.growth.after}% (${rep.growth.delta >= 0 ? '+' : ''}${rep.growth.delta}).`);
+  if (rep.fix && (rep.fix.fixed || rep.fix.again)) lines.push(ru ? `Проверка через неделю после ошибки: исправлено ${rep.fix.fixed}, снова ошибка ${rep.fix.again}.`
+    : `Қатеден бір апта өткен соңғы тексеріс: түзелді ${rep.fix.fixed}, қайта қате ${rep.fix.again}.`);
   if (rep.focus.length) lines.push((ru ? 'На следующей неделе: ' : 'Келесі аптада: ') + rep.focus.map(id => N(SKILL[id].name)).join(', ') + '.');
   return lines.join('\n');
 }

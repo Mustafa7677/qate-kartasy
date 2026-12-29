@@ -482,6 +482,8 @@ test('SQL: қатені тексеру core.js fixChecks/fixSummary-мен бі�
   const me = (await as(db, S[1], 'select ait_me() as m'))[0].m;
   assert.deepEqual(me.fix, C.fixChecks(studs[1].attempts, CONTENT, { now: Date.now() }));
   assert.deepEqual((await as(db, T2, 'select ait_fixes(7) as f'))[0].f, { fixed: 0, again: 0, open: 0, due: 0, total: 0, rows: [] });
+  assert.deepEqual((await as(db, T, 'select ait_student($1) as s', [S[2]]))[0].s.fix, C.fixChecks(studs[2].attempts, CONTENT, { now: Date.now() }));
+  await assert.rejects(as(db, T2, 'select ait_student($1)', [S[2]]));
   await assert.rejects(as(db, S[0], 'select ait_fixes(7)'));
   await assert.rejects(as(db, S[0], 'select ait_fix_checks($1)', [S[1]]));
 });

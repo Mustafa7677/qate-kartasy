@@ -60,3 +60,16 @@ test('class summary counts fixed and again, and lists who failed the check', () 
   const r2 = C.fixSummary([s2], CONTENT, { now: T0 + 17 * DAY });
   assert.equal(r2.total, 0); assert.equal(r2.fixed, 1);
 });
+
+test('weekly report counts checks closed in the last 7 days and adds a line for parents', () => {
+  const xs = [at(a, false, T0), at(b, true, T0 + 8 * DAY), at(c, true, T0 + 8 * DAY + 1)];
+  const fix = C.fixChecks(xs, CONTENT, { now: T0 + 9 * DAY });
+  const rep = C.weekReport(C.replay(xs, [], CONTENT), { now: T0 + 9 * DAY, content: CONTENT, fix });
+  assert.deepEqual(rep.fix, { fixed: 1, again: 0, open: 0 });
+  assert.ok(C.reportText(rep, 'ru').includes('исправлено 1, снова ошибка 0'));
+  assert.ok(C.reportText(rep, 'kk').includes('түзелді 1, қайта қате 0'));
+  const old = C.weekReport(C.replay(xs, [], CONTENT), { now: T0 + 30 * DAY, content: CONTENT, fix });
+  assert.deepEqual(old.fix, { fixed: 0, again: 0, open: 0 });
+  assert.ok(!C.reportText(old, 'ru').includes('Проверка через неделю'));
+  assert.equal(C.weekReport(C.initState(), { content: CONTENT }).fix, null);
+});

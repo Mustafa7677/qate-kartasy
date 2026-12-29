@@ -803,3 +803,27 @@ begin
 end $$;
 revoke all on function public.ait_fixes(int) from public, anon;
 grant execute on function public.ait_fixes(int) to authenticated;
+
+-- =====================================================================
+-- 11-нұсқа: мұғалімнің оқушы карточкасы мен ата-ана бетінде қатені тексеру нәтижесі (fix)
+-- Қайта іске қосуға қауіпсіз.
+-- =====================================================================
+create or replace function public.ait_student(sid uuid) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare nm text;
+begin
+  if public.my_role() <> 'curator' then raise exception 'Тек мұғалім'; end if;
+  select display_name into nm from public.profiles where id = sid and curator_id = auth.uid();
+  if not found then raise exception 'Оқушы табылмады'; end if;
+  return public.ait_state3(sid) || jsonb_build_object('name', nm, 'fix', public.ait_fix_checks(sid));
+end $$;
+create or replace function public.ait_child(sid uuid) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare nm text;
+begin
+  if public.my_role() <> 'parent' or not public.is_my_child(sid) then raise exception 'Бала табылмады'; end if;
+  select display_name into nm from public.profiles where id = sid;
+  return public.ait_state3(sid) || jsonb_build_object('name', nm, 'fix', public.ait_fix_checks(sid));
+end $$;
+revoke all on function public.ait_student(uuid), public.ait_child(uuid) from public, anon;
+grant execute on function public.ait_student(uuid), public.ait_child(uuid) to authenticated;
