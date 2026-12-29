@@ -10,7 +10,7 @@ import {
 } from './lib/core.js';
 import { CONTENT } from './content/index.js';
 import { lessonPlan } from './lib/plan.js';
-import { auditBank } from './lib/audit.js';
+import { auditBank, MIN_PER_SKILL } from './lib/audit.js';
 import { UI } from './i18n.js';
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -917,7 +917,7 @@ let qCache = null;
 function qualityPanel() {
   const r = (qCache ||= auditBank(CONTENT, { runs: 100 }))[lang], ps = qCache.perSkill;
   const pc = x => Math.round(100 * x) + '%', ok = c => `<span class="tag ${c ? 'st-ok' : 'st-lock'}">${c ? t('qOk') : t('qBad')}</span>`;
-  const few = ps.filter(x => x.n < 6), nmin = Math.min(...ps.map(x => x.n)), nmax = Math.max(...ps.map(x => x.n));
+  const few = ps.filter(x => x.n < MIN_PER_SKILL), nmin = Math.min(...ps.map(x => x.n)), nmax = Math.max(...ps.map(x => x.n));
   const dupes = [...r.tasks.duplicates, ...r.diag.duplicates, ...r.tasks.broken, ...r.diag.broken];
   const rows = [
     [t('qLongest'), `${pc(r.tasks.longestShare)} · ${t('diag')} ${pc(r.diag.longestShare)}`, r.tasks.longestShare <= 0.35 && r.diag.longestShare <= 0.35],

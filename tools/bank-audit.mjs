@@ -4,6 +4,7 @@ import { auditBank } from '../ait/lib/audit.js';
 const pc = x => (100 * x).toFixed(1) + '%';
 const r = auditBank(CONTENT);
 for (const [lang, g] of Object.entries(r)) {
+  if (lang === 'perSkill') continue;
   console.log(`\n== ${lang.toUpperCase()}`);
   for (const k of ['tasks', 'diag']) {
     const a = g[k];
@@ -14,3 +15,5 @@ for (const [lang, g] of Object.entries(r)) {
   }
   console.log(`сынақ тест, «ең ұзынын таңда» стратегиясы: орта есеппен ${g.mock.avg.toFixed(2)} / ${g.mock.of}`);
 }
+const ns = r.perSkill.map(x => x.n);
+console.log(`\n== Дағдыға тапсырма: ${Math.min(...ns)}–${Math.max(...ns)} (${ns.length} дағды)`);
