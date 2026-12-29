@@ -41,6 +41,15 @@ export const SKILLS = [
 export const SKILL = Object.fromEntries(SKILLS.map(s => [s.id, s]));
 
 /* ---------------- Тексеру: жабық тапсырмалар ---------------- */
+// Оқушы таңдаған қате нұсқалардың талдауы (content/miss.js). Дұрыс нұсқа мен талдауы жоқ нұсқа қайтпайды.
+export function missNotes(task, answer, lang = 'kk') {
+  if (!task?.miss || (task.type !== 'single' && task.type !== 'multi')) return [];
+  const m = task.miss[lang] || task.miss.kk, opts = task.opts[lang] || task.opts.kk;
+  const right = [].concat(task.ans);
+  const picked = task.type === 'single' ? (answer === '' || answer == null ? [] : [Number(answer)]) : [].concat(answer ?? []).map(Number);
+  return picked.filter(i => !right.includes(i) && m[i]).map(i => ({ opt: opts[i], text: m[i] }));
+}
+
 export function scoreClosed(task, answer) {
   if (answer === null || answer === undefined || answer === '') return false;
   switch (task.type) {

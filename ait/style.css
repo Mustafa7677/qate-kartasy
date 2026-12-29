@@ -82,3 +82,4 @@ main{padding-bottom:180px}
 @media print{.plan .ptask{break-inside:avoid}}
 .fixc{border-color:var(--c2)}
 .fixl{margin:6px 0 6px 18px}
+.fb .miss,.skill .miss{border-left:3px solid var(--c4);padding-left:.6rem;margin:.5rem 0}
