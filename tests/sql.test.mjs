@@ -446,3 +446,42 @@ test('SQL: «кімге жазу» тізімі core.js attention-пен бір�
   assert.deepEqual((await as(db, T2, 'select ait_attention(7) as a'))[0].a, { total: 0, rows: [] });
   await assert.rejects(as(db, S[0], 'select ait_attention(7)'));
 });
+
+test('SQL: қатені тексеру core.js fixChecks/fixSummary-мен бірдей, тек өз оқушылары', async () => {
+  const db = await makeDb();
+  const T = uid(1), T2 = uid(2);
+  const S = Array.from({ length: 6 }, (_, i) => uid(200 + i));
+  await users(db, [[T, 'curator', 'T'], [T2, 'curator', 'T2'], ...S.map((id, i) => [id, 'student', 'S' + i])]);
+  await db.query('update profiles set curator_id = $1 where id = any($2)', [T, S]);
+  const now = Date.now(), H = 3600000;
+  let x = 7; const rnd = () => (x = (x * 16807) % 2147483647) / 2147483647;
+  const skills = ['ct.assume', 'qd.corr', 'rc.source'];
+  const studs = [];
+  for (let i = 0; i < S.length; i++) {
+    const attempts = [];
+    for (let k = 0; k < 34; k++) {
+      const sk = skills[Math.floor(rnd() * skills.length)], pool = CONTENT.tasks.filter(t => t.skill === sk);
+      const tk = pool[Math.floor(rnd() * pool.length)];
+      const t = now - 26 * 24 * H + k * 18 * H + i * 1000;
+      attempts.push({ task_id: tk.id, skill: tk.skill, correct: rnd() < 0.55 + i * 0.05, created_at: new Date(t).toISOString(), guess: C.guessOf(tk) });
+    }
+    if (i === 0) { const d = CONTENT.diag[0]; attempts.push({ task_id: d.id, skill: d.skill, correct: false, created_at: new Date(now - 20 * 24 * H).toISOString(), guess: 0.25 }); }
+    attempts.sort((a, b) => a.created_at.localeCompare(b.created_at));
+    for (const a of attempts) await db.query('insert into ait_attempts(student_id, task_id, skill, correct, guess, created_at) values ($1,$2,$3,$4,$5,$6)', [S[i], a.task_id, a.skill, a.correct, a.guess, a.created_at]);
+    studs.push({ id: S[i], name: 'S' + i, attempts });
+  }
+  const at = new Date(now).toISOString();
+  for (const s of studs) {
+    await db.exec('reset role');
+    const got = (await db.query('select public.ait_fix_checks($1, $2) f', [s.id, at])).rows[0].f;
+    assert.deepEqual(got, C.fixChecks(s.attempts, CONTENT, { now }), s.name);
+  }
+  const want = C.fixSummary(studs, CONTENT, { now: Date.now() });
+  assert.ok(want.fixed + want.again > 0 && want.total > 0, 'scenario covers fixed and again');
+  assert.deepEqual((await as(db, T, 'select ait_fixes(7) as f'))[0].f, want);
+  const me = (await as(db, S[1], 'select ait_me() as m'))[0].m;
+  assert.deepEqual(me.fix, C.fixChecks(studs[1].attempts, CONTENT, { now: Date.now() }));
+  assert.deepEqual((await as(db, T2, 'select ait_fixes(7) as f'))[0].f, { fixed: 0, again: 0, open: 0, due: 0, total: 0, rows: [] });
+  await assert.rejects(as(db, S[0], 'select ait_fixes(7)'));
+  await assert.rejects(as(db, S[0], 'select ait_fix_checks($1)', [S[1]]));
+});

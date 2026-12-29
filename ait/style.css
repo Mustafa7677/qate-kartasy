@@ -80,3 +80,5 @@ main{padding-bottom:180px}
 .ptask{border-top:1px solid var(--line);padding-top:10px;margin-top:10px}
 .ptask ol{margin:6px 0 6px 20px}
 @media print{.plan .ptask{break-inside:avoid}}
+.fixc{border-color:var(--c2)}
+.fixl{margin:6px 0 6px 18px}

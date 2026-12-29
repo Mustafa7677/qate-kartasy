@@ -720,3 +720,86 @@ begin
 end $$;
 revoke all on function public.ait_attention(int) from public, anon;
 grant execute on function public.ait_attention(int) to authenticated;
+
+-- =====================================================================
+-- 10-нұсқа: қатенің шынымен түзелгенін тексеру (core.js fixChecks, fixSummary-мен бірдей)
+-- Қайта іске қосуға қауіпсіз. Жаңа кесте жоқ: бәрі ait_attempts-тен есептеледі.
+-- =====================================================================
+-- Қате кеткен дағды бойынша тексеріс ашылады (t0). 3-күні сол тапсырманы қайталау, 7-күннен бастап
+-- қате кеткен тапсырмалардан басқа екі тапсырма: екеуі де дұрыс болса — fixed, біреуі қате болса — again
+-- және сол қатеден жаңа тексеріс. Тексеріс аптасындағы қателер сол тексеріске қосылады. Уақыт — эпоха мс.
+create or replace function public.ait_fix_checks(sid uuid, at timestamptz default now()) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare
+  r record; st jsonb := '{}'::jsonb; closed jsonb := '[]'::jsonb; c jsonb; t0 bigint;
+  d constant bigint := 86400000; nowms bigint := (extract(epoch from at) * 1000)::bigint;
+begin
+  for r in select a.task_id, a.skill, a.correct, (extract(epoch from a.created_at) * 1000)::bigint t
+           from public.ait_attempts a where a.student_id = sid and a.task_id !~ '^d[AB]\.' order by a.created_at, a.id loop
+    c := st -> r.skill;
+    if c is null then
+      if not r.correct then
+        st := st || jsonb_build_object(r.skill, jsonb_build_object('t0', r.t, 'task', r.task_id, 'err', jsonb_build_array(r.task_id), 'practiced', null, 'done', 0));
+      end if;
+      continue;
+    end if;
+    t0 := (c ->> 't0')::bigint;
+    if r.t < t0 + 7 * d then
+      if not r.correct and not ((c -> 'err') ? r.task_id) then c := jsonb_set(c, '{err}', (c -> 'err') || to_jsonb(r.task_id)); end if;
+      if jsonb_typeof(c -> 'practiced') = 'null' and r.t >= t0 + 3 * d then c := jsonb_set(c, '{practiced}', to_jsonb(r.t)); end if;
+      st := jsonb_set(st, array[r.skill], c);
+      continue;
+    end if;
+    if (c -> 'err') ? r.task_id then continue; end if;
+    if not r.correct then
+      closed := closed || jsonb_build_array(jsonb_build_object('skill', r.skill, 't0', t0, 'at', r.t, 'status', 'again'));
+      st := jsonb_set(st, array[r.skill], jsonb_build_object('t0', r.t, 'task', r.task_id, 'err', jsonb_build_array(r.task_id), 'practiced', null, 'done', 0));
+      continue;
+    end if;
+    if (c ->> 'done')::int + 1 >= 2 then
+      closed := closed || jsonb_build_array(jsonb_build_object('skill', r.skill, 't0', t0, 'at', r.t, 'status', 'fixed'));
+      st := st - r.skill;
+    else
+      st := jsonb_set(st, array[r.skill], jsonb_set(c, '{done}', to_jsonb((c ->> 'done')::int + 1)));
+    end if;
+  end loop;
+  return jsonb_build_object(
+    'open', coalesce((select jsonb_agg(jsonb_build_object('skill', k, 't0', (v ->> 't0')::bigint, 'task', v ->> 'task', 'err', v -> 'err',
+        'practiced', jsonb_typeof(v -> 'practiced') <> 'null', 'done', (v ->> 'done')::int,
+        'stage', case when nowms >= (v ->> 't0')::bigint + 7 * d then 'check'
+                      when nowms < (v ->> 't0')::bigint + 3 * d then 'wait'
+                      when jsonb_typeof(v -> 'practiced') <> 'null' then 'week' else 'practice' end)
+        order by (v ->> 't0')::bigint, k) from jsonb_each(st) e(k, v)), '[]'::jsonb),
+    'closed', closed);
+end $$;
+revoke all on function public.ait_fix_checks(uuid, timestamptz) from public, anon, authenticated;
+
+create or replace function public.ait_me() returns jsonb language sql stable security definer set search_path = public as $$
+  select public.ait_state3(auth.uid()) || jsonb_build_object('fix', public.ait_fix_checks(auth.uid()))
+$$;
+revoke all on function public.ait_me() from public, anon;
+grant execute on function public.ait_me() to authenticated;
+
+create or replace function public.ait_fixes(lim int default 7) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare me uuid := auth.uid();
+begin
+  if public.my_role() <> 'curator' then raise exception 'Тек мұғалім'; end if;
+  return (
+  with studs as (select id, display_name name, public.ait_fix_checks(id) f from public.profiles where curator_id = me and role = 'student'),
+  cl as (select s.id, s.name, x from studs s, jsonb_array_elements(s.f -> 'closed') x),
+  op as (select s.id, x from studs s, jsonb_array_elements(s.f -> 'open') x),
+  lastc as (select distinct on (id, x ->> 'skill') id, name, x ->> 'skill' skill, x ->> 'status' status, (x ->> 'at')::bigint at
+            from cl order by id, x ->> 'skill', (x ->> 'at')::bigint desc),
+  rows as (select * from lastc where status = 'again')
+  select jsonb_build_object(
+    'fixed', (select count(*) from cl where x ->> 'status' = 'fixed'),
+    'again', (select count(*) from cl where x ->> 'status' = 'again'),
+    'open', (select count(*) from op),
+    'due', (select count(*) from op where x ->> 'stage' = 'check'),
+    'total', (select count(*) from rows),
+    'rows', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'name', name, 'skill', skill, 'at', at) order by at desc, name, skill)
+                      from (select * from rows order by at desc, name, skill limit least(greatest(lim, 1), 50)) z), '[]'::jsonb)));
+end $$;
+revoke all on function public.ait_fixes(int) from public, anon;
+grant execute on function public.ait_fixes(int) to authenticated;
