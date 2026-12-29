@@ -10,6 +10,7 @@ import {
 } from './lib/core.js';
 import { CONTENT } from './content/index.js';
 import { lessonPlan } from './lib/plan.js';
+import { auditBank } from './lib/audit.js';
 import { UI } from './i18n.js';
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -911,9 +912,27 @@ VIEWS.school = async view => {
   };
 };
 
+// Банк сапасы: жауапты мағынасын оқымай табуға бола ма (CI-дегі tests/bank.test.mjs-пен бірдей шектер)
+let qCache = null;
+function qualityPanel() {
+  const r = (qCache ||= auditBank(CONTENT, { runs: 100 }))[lang], ps = qCache.perSkill;
+  const pc = x => Math.round(100 * x) + '%', ok = c => `<span class="tag ${c ? 'st-ok' : 'st-lock'}">${c ? t('qOk') : t('qBad')}</span>`;
+  const few = ps.filter(x => x.n < 6), nmin = Math.min(...ps.map(x => x.n)), nmax = Math.max(...ps.map(x => x.n));
+  const dupes = [...r.tasks.duplicates, ...r.diag.duplicates, ...r.tasks.broken, ...r.diag.broken];
+  const rows = [
+    [t('qLongest'), `${pc(r.tasks.longestShare)} · ${t('diag')} ${pc(r.diag.longestShare)}`, r.tasks.longestShare <= 0.35 && r.diag.longestShare <= 0.35],
+    [t('qPos'), r.tasks.posShare.map((x, i) => 'ABCD'[i] + ' ' + pc(x)).join(' · '), r.tasks.posShare.every(x => x <= 0.35)],
+    [t('qMock'), `${r.mock.avg.toFixed(1)} / ${r.mock.of}`, r.mock.avg <= 8],
+    [t('qPerSkill'), `${nmin}–${nmax}${few.length ? ` · ${few.map(x => esc(L(SKILL[x.skill].name))).join(', ')}` : ''}`, !few.length],
+    [t('qDupes'), String(dupes.length), !dupes.length],
+  ];
+  return `<section class="panel" data-role="quality"><h2>${t('qTitle')}</h2><table class="tbl"><tbody>${rows.map(([a, b, c]) => `<tr><td>${a}</td><td><b>${b}</b></td><td>${ok(c)}</td></tr>`).join('')}</tbody></table>
+    <p class="note">${t('qNote')}</p></section>`;
+}
+
 VIEWS.bank = async (view, refresh = false) => {
   const st = await api.bank(refresh);
-  view.innerHTML = `<section class="panel scroll"><div class="row"><p class="note" style="margin:0">${t('bankNote')}</p>${DEMO ? '' : `<button class="ghost sm" id="br">${t('recount')}</button>`}</div><table class="tbl"><thead><tr><th>ID</th><th>${t('task')}</th><th>${t('n')}</th><th>${t('p')}</th><th>${t('disc')}</th><th>${t('flags')}</th></tr></thead><tbody>
+  view.innerHTML = qualityPanel() + `<section class="panel scroll"><div class="row"><p class="note" style="margin:0">${t('bankNote')}</p>${DEMO ? '' : `<button class="ghost sm" id="br">${t('recount')}</button>`}</div><table class="tbl"><thead><tr><th>ID</th><th>${t('task')}</th><th>${t('n')}</th><th>${t('p')}</th><th>${t('disc')}</th><th>${t('flags')}</th></tr></thead><tbody>
     ${st.map(r => `<tr><td><code>${esc(r.id)}</code></td><td>${esc(L(TASK[r.id]?.q || '')).slice(0, 70)}</td><td>${r.n}</td><td>${r.p}</td><td>${r.disc ?? '—'}</td><td>${r.flags.map(f => `<span class="tag st-lock">${t('flag')[f]}</span>`).join(' ')}</td></tr>`).join('')}</tbody></table></section>`;
   $('#br')?.addEventListener('click', () => VIEWS.bank(view, true));
 };
@@ -941,11 +960,12 @@ const TOUR = [
   { role: 'student', tab: 'book', sel: 'details.skill', t: { kk: 'Оқулық: әр дағдыға қысқа сабақ, мысал және жиі кездесетін қате.', ru: 'Учебник: по каждому навыку короткий урок, пример и типичная ошибка.' } },
   { role: 'student', tab: 'profile', sel: '.rtext', t: { kk: 'Апталық есеп және ата-анаға арналған код. Ата-ана баласының есебін өзі көреді.', ru: 'Недельный отчёт и код для родителей. Родитель сам видит отчёт своего ребёнка.' } },
   { role: 'curator', tab: 'klass', sel: '[data-role=attention]', t: { kk: 'Мұғалім таңертең кімге жазу керегін көреді: себебі мен дайын хабарлама.', ru: 'Учитель утром видит, кому написать сегодня: причина и готовое сообщение.' } },
+  { role: 'curator', tab: 'klass', sel: '[data-role=fixes]', t: { kk: 'Қате шынымен түзелді ме: бір аптадан кейін оқушы басқа екі тапсырманы шешеді. Қайта қателескендер тізімде.', ru: 'Исправлена ли ошибка по-настоящему: через неделю ученик решает две другие задачи. Кто снова ошибся, виден в списке.' } },
   { role: 'curator', tab: 'klass', sel: '[data-role=growth]', t: { kk: 'Сыныптың өсімі: кіріс пен бақылау диагностикасы және сынақ тесттер, модуль бойынша.', ru: 'Рост класса: входная и контрольная диагностика и пробные тесты, по модулям.' } },
   { role: 'curator', tab: 'queue', sel: 'section[data-id]', t: { kk: 'Ашық жауапты AI критерийлер бойынша тексереді. Сенімсіз, үлгіге ұқсас және іріктеме жауаптар мұғалімге түседі.', ru: 'Открытые ответы ИИ проверяет по критериям. Сомнительные, похожие на образец и выборочные попадают к учителю.' } },
   { role: 'curator', tab: 'accuracy', sel: '.stats', t: { kk: 'AI дәлдігі: мұғаліммен сәйкестік және каппа. Осылай AI бағасына қаншалықты сенуге болатынын өлшейміз.', ru: 'Точность ИИ: совпадение с учителем и каппа. Так мы измеряем, насколько можно доверять оценке ИИ.' } },
   { role: 'methodist', tab: 'school', sel: '[data-role=school]', t: { kk: 'Әдіскер бүкіл мектепті көреді: әр мұғалімнің сыныбы, белсенділік, өсім.', ru: 'Методист видит всю школу: класс каждого учителя, активность, рост.' } },
-  { role: 'methodist', tab: 'bank', sel: '.tbl', t: { kk: 'Тапсырма банкінің сапасы: тым оңай, тым қиын және кілті күдікті тапсырмалар белгіленеді.', ru: 'Качество банка задач: отмечаются слишком лёгкие, слишком трудные и задачи с подозрительным ключом.' } },
+  { role: 'methodist', tab: 'bank', sel: '[data-role=quality]', t: { kk: 'Банк сапасы автоматты тексеріледі: жауапты нұсқаның ұзындығы не орны бойынша табуға болмайды. Төменде әр тапсырманың статистикасы.', ru: 'Качество банка проверяется автоматически: ответ нельзя угадать по длине или месту варианта. Ниже статистика по каждой задаче.' } },
   { role: 'parent', tab: 'child', sel: '.panel', t: { kk: 'Ата-ана тек өз баласының карточкасын көреді: апталық есеп, диагностика, сынақ тест.', ru: 'Родитель видит только карточку своего ребёнка: недельный отчёт, диагностика, пробные тесты.' } },
 ];
 async function tourGo(i) {

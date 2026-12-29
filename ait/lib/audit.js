@@ -1,6 +1,6 @@
 // Тапсырмалар банкінің сапа аудиті: жауапты мағынасын оқымай-ақ табуға мүмкіндік беретін белгілерді іздейді.
 // CI тесті (tests/bank.test.mjs) шектен асса құлайды, `node tools/bank-audit.mjs` толық есепті шығарады.
-import { mockItems, mockResult, initState } from './core.js';
+import { mockItems, mockResult, initState, SKILLS, MODULES } from './core.js';
 
 const LANGS = ['kk', 'ru'];
 const longestIdx = opts => { let b = 0; opts.forEach((o, i) => { if (o.length > opts[b].length) b = i; }); return b; };
@@ -43,10 +43,13 @@ export function longestMockScore(content, lang, runs = 300) {
   return { avg: sum / runs, of: n };
 }
 
-export function auditBank(content) {
+export function auditBank(content, { runs = 300 } = {}) {
   const out = {};
   for (const lang of LANGS) out[lang] = {
-    tasks: auditGroup(content.tasks, lang), diag: auditGroup(content.diag, lang), mock: longestMockScore(content, lang),
+    tasks: auditGroup(content.tasks, lang), diag: auditGroup(content.diag, lang), mock: longestMockScore(content, lang, runs),
   };
+  // Дайын модульдердегі әр дағдыға жаттығу тапсырмаларының саны (7-күнгі тексеріске жаңа тапсырма керек)
+  out.perSkill = SKILLS.filter(s => !MODULES.find(m => m.id === s.module)?.draft)
+    .map(s => ({ skill: s.id, n: content.tasks.filter(t => t.skill === s.id).length }));
   return out;
 }
