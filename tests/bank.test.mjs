@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { CONTENT } from '../ait/content/index.js';
 import { TASKS } from '../ait/content/tasks.js';
 import { TASKS2 } from '../ait/content/tasks2.js';
+import { TASKS3 } from '../ait/content/tasks3.js';
 import { DIAG } from '../ait/content/diag.js';
-import { auditBank } from '../ait/lib/audit.js';
+import { auditBank, MIN_PER_SKILL } from '../ait/lib/audit.js';
 import { balance } from '../ait/content/balance.js';
 
 const report = auditBank(CONTENT);
@@ -28,12 +29,21 @@ test('"pick the longest" scores close to chance on the mock test', () => {
 });
 
 test('balancing keeps the correct answer text and is stable', () => {
-  const raw = [...TASKS, ...TASKS2, ...DIAG], by = Object.fromEntries([...CONTENT.tasks, ...CONTENT.diag].map(t => [t.id, t]));
+  const raw = [...TASKS, ...TASKS2, ...TASKS3, ...DIAG], by = Object.fromEntries([...CONTENT.tasks, ...CONTENT.diag].map(t => [t.id, t]));
   for (const t of raw) {
     const b = by[t.id];
     if (t.type === 'single') for (const l of ['kk', 'ru']) assert.equal(b.opts[l][b.ans], t.opts[l][t.ans], t.id);
     if (t.type === 'multi') for (const l of ['kk', 'ru']) assert.deepEqual(b.ans.map(i => b.opts[l][i]).sort(), t.ans.map(i => t.opts[l][i]).sort(), t.id);
     if (t.opts) for (const l of ['kk', 'ru']) assert.deepEqual([...b.opts[l]].sort(), [...t.opts[l]].sort(), t.id);
   }
-  assert.deepEqual(balance([...TASKS, ...TASKS2]).map(t => t.ans), CONTENT.tasks.map(t => t.ans));
+  assert.deepEqual(balance([...TASKS, ...TASKS2, ...TASKS3]).map(t => t.ans), CONTENT.tasks.map(t => t.ans));
+});
+
+test(`every ready skill has at least ${MIN_PER_SKILL} practice tasks, unique ids`, () => {
+  const ps = auditBank(CONTENT, { runs: 1 }).perSkill;
+  assert.equal(ps.length, 20);
+  for (const x of ps) assert.ok(x.n >= MIN_PER_SKILL, `${x.skill}: ${x.n}`);
+  const ids = CONTENT.tasks.map(t => t.id);
+  assert.equal(new Set(ids).size, ids.length);
+  for (const t of CONTENT.tasks) assert.ok(t.why?.kk && t.why?.ru && t.q?.kk && t.q?.ru, t.id);
 });

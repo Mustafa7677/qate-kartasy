@@ -43,6 +43,9 @@ export function longestMockScore(content, lang, runs = 300) {
   return { avg: sum / runs, of: n };
 }
 
+// Әр дағдыға кемінде осынша жаттығу: 7-күнгі тексеріске оқушы көрмеген тапсырма қалуы үшін
+export const MIN_PER_SKILL = 8;
+
 export function auditBank(content, { runs = 300 } = {}) {
   const out = {};
   for (const lang of LANGS) out[lang] = {

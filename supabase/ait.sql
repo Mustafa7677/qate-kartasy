@@ -362,8 +362,10 @@ create materialized view public.ait_bank_stats as
   )
   select r.task_id as id, count(*)::int as n,
          round(100.0 * avg(case when r.correct then 1 else 0 end))::int as p,
+         -- core.js pearson сияқты: 3-тен аз жауапта ажырату есептелмейді
+         case when count(*) >= 3 then
          round(corr(case when r.correct then 1 else 0 end,
-                    case when a.n > 1 then (a.ok - case when r.correct then 1 else 0 end)::double precision / (a.n - 1) else 0.5 end)::numeric, 2)::double precision as disc,
+                    case when a.n > 1 then (a.ok - case when r.correct then 1 else 0 end)::double precision / (a.n - 1) else 0.5 end)::numeric, 2)::double precision end as disc,
          now() as computed_at
   from recent r join acc a using (student_id) group by r.task_id;
 create unique index if not exists ait_bank_stats_id on public.ait_bank_stats(id);
