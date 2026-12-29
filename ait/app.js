@@ -300,7 +300,7 @@ const TABS = {
   methodist: ['school', 'bank', 'book'],
   parent: ['child'],
 };
-let tab = null;
+let tab = null, refocus = false;
 
 const WEEK_GOAL = 5; // аптасына 5 күн: AIT-ке дейін тұрақты жаттығу
 async function route() {
@@ -309,13 +309,14 @@ async function route() {
   const tabs = TABS[me.role];
   if (!tabs) { app.innerHTML = `<div class="panel"><p>${lang === 'ru' ? 'Для этой роли тренажёр пока не предусмотрен.' : 'Бұл рөлге тренажёр әзірге жоқ.'}</p></div>`; return; }
   if (!tabs.includes(tab)) tab = tabs[0];
-  app.innerHTML = `<nav class="tabs">${tabs.map(k => `<button data-tab="${k}" class="${k === tab ? 'on' : ''}">${t(k)}</button>`).join('')}</nav><div id="view"></div>`;
-  app.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { tab = b.dataset.tab; route(); });
+  app.innerHTML = `<nav class="tabs" aria-label="${t('menu')}">${tabs.map(k => `<button data-tab="${k}" class="${k === tab ? 'on' : ''}"${k === tab ? ' aria-current="page"' : ''}>${t(k)}</button>`).join('')}</nav><div id="view"></div>`;
+  if (refocus) { refocus = false; app.querySelector('[aria-current="page"]')?.focus(); }
+  app.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { tab = b.dataset.tab; refocus = true; route(); });
   const view = $('#view');
   try {
     if (me.role === 'student' && !hist) await loadMine();
     await VIEWS[tab](view);
-  } catch (e) { view.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+  } catch (e) { view.innerHTML = `<p class="err" role="alert">${esc(e.message)}</p>`; }
 }
 
 function renderAuth() {
@@ -458,7 +459,7 @@ function taskView(view, task, head, onAnswer, onNext, { diag = false, mock = fal
   if (task.type === 'number') body = `<label>${t('yourAnswer')}<input id="num" inputmode="decimal" autocomplete="off">${task.unit ? `<small>${esc(task.unit)}</small>` : ''}</label>`;
   view.innerHTML = `<section class="panel">${head}<p class="kicker">${mock ? t('mockTitle') + ' · ' + esc(L(MODULES.find(m => m.id === SKILL[task.skill].module).name)) : (diag ? t('diag') : t('task')) + ' · ' + esc(L(SKILL[task.skill].name))}</p>${diag && head.includes('>1 /') ? `<p class="note">${t('diagNote')}</p>` : ''}
     ${task.stim ? `<blockquote class="stim">${esc(L(task.stim))}</blockquote>` : ''}<h3>${esc(L(task.q))}</h3><div class="opts">${body}</div>
-    <div id="fb"></div><div class="row"><button id="ck">${mock ? t('next') : t('check')}</button>${mock ? `<button class="ghost" id="skp">${t('skip')}</button>` : ''}</div></section>`;
+    <div id="fb" role="status" aria-live="polite"></div><div class="row"><button id="ck">${mock ? t('next') : t('check')}</button>${mock ? `<button class="ghost" id="skp">${t('skip')}</button>` : ''}</div></section>`;
   $('#skp')?.addEventListener('click', () => onNext());
   let seq = [];
   if (task.type === 'order') {
@@ -488,15 +489,15 @@ function openView(view, task, head, onResult, onNext) {
   view.innerHTML = `<section class="panel">${head}<p class="kicker">${t('open')} · ${task.skills.map(s => esc(L(SKILL[s].name))).join(', ')}</p>
     ${task.stim ? `<blockquote class="stim">${esc(L(task.stim))}</blockquote>` : ''}<h3>${esc(L(task.prompt))}</h3>
     <details class="rub"><summary>${t('criteria')}</summary><ul>${task.rubric.map(c => `<li><b>${esc(L(c.name))}</b> (${c.max}) — ${esc(L(c.desc))}</li>`).join('')}</ul></details>
-    <textarea id="tx" rows="9" maxlength="4000"></textarea><p class="note"><span id="wc">0</span> ${t('words')} · ${t('target')}: ${lo}–${hi}</p>
-    <div id="fb"></div><button id="sb">${t('submit')}</button></section>`;
+    <textarea id="tx" rows="9" maxlength="4000" aria-label="${t('yourAnswer')}"></textarea><p class="note"><span id="wc">0</span> ${t('words')} · ${t('target')}: ${lo}–${hi}</p>
+    <div id="fb" role="status" aria-live="polite"></div><button id="sb">${t('submit')}</button></section>`;
   const tx = $('#tx'), wc = $('#wc'), dkey = 'ait.draft.' + task.id;
   tx.oninput = () => { const n = words(tx.value); wc.textContent = n; wc.className = n < lo || n > hi ? 'warn' : 'good'; localStorage.setItem(dkey, tx.value); };
   tx.value = localStorage.getItem(dkey) || ''; tx.oninput();
   const render = (row, prev) => {
     const res = row.result ? sanitizeOpenResult(row.result, task) : sanitizeOpenResult({ criteria: task.rubric.map(c => ({ id: c.id, score: row.scores?.[c.id] })) }, task);
     const before = prev ? Math.round(fractionOf(prev, task) * maxOf(task)) : null;
-    const copied = (row.result?.copy ?? 0) >= COPY_FLAG ? `<p class="err">${t('copyWarn')}</p>` : '';
+    const copied = (row.result?.copy ?? 0) >= COPY_FLAG ? `<p class="err" role="alert">${t('copyWarn')}</p>` : '';
     return `<div class="fb">${copied}${prev ? `<p><b>${t('revised')}:</b> ${before} → ${res.total} / ${res.max} (${res.total - before >= 0 ? '+' : ''}${res.total - before})</p>` : ''}<p class="big">${t('total')}: ${res.total} / ${res.max}</p>
         <div class="crit">${res.criteria.map(c => { const r = task.rubric.find(x => x.id === c.id); return `<div><div class="b"><span>${esc(L(r.name))}</span><b>${c.score}/${c.max}</b></div>${c.feedback ? `<p>${esc(c.feedback)}</p>` : ''}${c.evidence ? `<p class="note">«${esc(c.evidence)}»</p>` : ''}${c.score < c.max && task.anchors?.[c.id] ? `<details class="anc"><summary>${t('anchorShow')}</summary><p><span class="tag g">${c.max}</span> «${esc(L(task.anchors[c.id].full))}»</p><p><span class="tag y">${t('anchorPart')}</span> «${esc(L(task.anchors[c.id].part))}»</p></details>` : ''}</div>`; }).join('')}</div>
         ${res.summary ? `<p>${esc(res.summary)}</p>` : ''}${res.next_step ? `<p><b>${t('nextStep')}:</b> ${esc(res.next_step)}</p>` : ''}
@@ -506,7 +507,7 @@ function openView(view, task, head, onResult, onNext) {
   let first = null;
   $('#sb').onclick = async () => {
     const text = tx.value.trim(); if (words(text) < 5) return;
-    if (navigator.onLine === false) { $('#fb').innerHTML = `<p class="err">${t('offline')}</p>`; return; }
+    if (navigator.onLine === false) { $('#fb').innerHTML = `<p class="err" role="alert">${t('offline')}</p>`; return; }
     const b = $('#sb'); b.disabled = true; b.textContent = t('checking');
     try {
       const row = await api.checkOpen(task, text, first ? first.id : null);
@@ -528,7 +529,7 @@ function openView(view, task, head, onResult, onNext) {
           b.onclick = submitAgain;
         };
       }
-    } catch (e) { b.disabled = false; b.textContent = first ? t('sendRevision') : t('submit'); $('#fb').innerHTML = (first ? render(first, null) : '') + `<p class="err">${t('errAi')}: ${esc(e.message)}</p>`; }
+    } catch (e) { b.disabled = false; b.textContent = first ? t('sendRevision') : t('submit'); $('#fb').innerHTML = (first ? render(first, null) : '') + `<p class="err" role="alert">${t('errAi')}: ${esc(e.message)}</p>`; }
   };
   const submitAgain = $('#sb').onclick;
 }
@@ -616,7 +617,7 @@ function runMock() {
       ${prevScore != null ? `<p>${t('prevMock')}: ${prevScore}% (${res.score - prevScore >= 0 ? '+' : ''}${res.score - prevScore})</p>` : ''}
       <p class="note">${t('timeUsed')}: ${Math.floor(res.seconds / 60)} ${t('minutes')} ${res.seconds % 60} c</p>
       <div class="bars">${Object.entries(res.modules).map(([m, v]) => bar(modName(m), v)).join('')}</div>
-      ${saveErr ? `<p class="err">${esc(saveErr)}</p>` : ''}</section>
+      ${saveErr ? `<p class="err" role="alert">${esc(saveErr)}</p>` : ''}</section>
       ${res.wrong.length ? `<section class="panel"><h2>${t('review_')}</h2>${res.wrong.map(id => { const tk = TASK[id]; const opts = tk.opts ? (tk.opts[lang] || tk.opts.kk) : [];
         const key = tk.type === 'number' ? `${tk.ans}${tk.unit ? ' ' + tk.unit : ''}` : tk.type === 'order' ? tk.ans.map(k => opts[k]).join(' → ') : [].concat(tk.ans).map(k => opts[k]).join('; ');
         return `<details class="skill"><summary><span>${esc(L(tk.q))}</span><span class="tag">${answers[id] === undefined ? t('skipped') : t('wrong')}</span></summary>${tk.stim ? `<blockquote class="stim">${esc(L(tk.stim))}</blockquote>` : ''}<p><b>${esc(key)}</b></p><p>${esc(L(tk.why))}</p></details>`; }).join('')}</section>` : ''}
@@ -656,7 +657,7 @@ VIEWS.profile = async view => {
   const rp = reportPanel(state, hist.opens, rounds, '');
   view.innerHTML = `<div class="grid2">${rp.html}${diagPanel(rounds)}</div>${mockPanel(hist.mocks)}<div class="grid2"><section class="panel"><h2>${t('modules')}</h2><div class="bars">${profile(state).map(m => bar(esc(L(MODULES.find(x => x.id === m.id).name)), m.score)).join('')}</div>
       <h3>${t('parentCode')}</h3><p><b>${esc(DEMO ? 'DEMO-P7' : me.parent_code || '—')}</b></p><p class="note">${t('parentCodeNote')}</p>
-      ${!DEMO && me.curator_id == null ? `<h3>${t('joinCode')}</h3><div class="row"><input id="jc" maxlength="12"><button id="jb" class="ghost">${t('join')}</button></div><p id="jm"></p>` : ''}</section>
+      ${!DEMO && me.curator_id == null ? `<h3>${t('joinCode')}</h3><div class="row"><input id="jc" maxlength="12" aria-label="${t('joinCode')}"><button id="jb" class="ghost">${t('join')}</button></div><p id="jm" aria-live="polite"></p>` : ''}</section>
     <section class="panel"><h2>${t('skills')}</h2><table class="tbl"><tbody>${SKILLS.map(s => { const st = skillStatus(s.id); return `<tr><td>${esc(L(s.name))}</td><td><span class="tag st-${st}">${t('status')[st]}</span></td><td>${pct(state.skills[s.id].p)}%</td></tr>`; }).join('')}</tbody></table>
       ${due.length ? `<p class="note">${t('status').due}: ${due.map(id => esc(L(SKILL[id].name))).join(', ')}</p>` : ''}</section></div>
     <section class="panel"><h2>${t('history')}</h2>${hist.opens.length ? hist.opens.slice().reverse().map(o => { const tk = OPEN[o.task_id]; if (!tk) return ''; const f = fractionOf(o, tk); return `<div class="hrow"><span>${new Date(o.created_at).toLocaleDateString(lang === 'ru' ? 'ru-RU' : 'kk-KZ')}</span><span>${esc(L(tk.prompt)).slice(0, 80)}…</span><b>${Math.round(f * maxOf(tk))}/${maxOf(tk)}</b><span class="tag">${o.revision_of != null ? t('revisionTag') + ' ' : ''}${o.review_status === 'needs_review' ? '⏳' : o.review_status === 'corrected' || o.review_status === 'confirmed' ? '✓' : ''}</span></div>`; }).join('') : `<p class="note">${t('empty')}</p>`}</section>`;
@@ -710,7 +711,7 @@ VIEWS.klass = async view => {
     <section class="panel"><h2>${t('weakest')}</h2>${k.weak.length ? `<div class="bars">${k.weak.map(w => `<div class="b"><span>${esc(L(SKILL[w.id].name))}</span><div class="t"><div class="f" style="width:${Math.round(100 * w.low / w.of)}%;background:var(--c4)"></div></div><b>${w.low}/${w.of}</b></div>`).join('')}</div><p class="note">${t('lowOf')}</p>` : `<p class="note">${t('empty')}</p>`}</section>
     ${at ? attentionPanel(at) : ''}
     ${g ? growthPanel(g) : ''}
-    <section class="panel scroll"><div class="row"><input id="ks" placeholder="${t('search')}" value="${esc(kq)}" style="max-width:320px"><span class="note">${t('shown')} ${k.total ? koff + 1 : 0}–${koff + k.rows.length} ${t('of')} ${k.total}</span></div>
+    <section class="panel scroll"><div class="row"><input id="ks" type="search" aria-label="${t('search')}" placeholder="${t('search')}" value="${esc(kq)}" style="max-width:320px"><span class="note">${t('shown')} ${k.total ? koff + 1 : 0}–${koff + k.rows.length} ${t('of')} ${k.total}</span></div>
       <table class="tbl mtx"><thead><tr><th>${t('student_')}</th>${mods.map(m => `<th>${esc(L(m.name))}</th>`).join('')}<th>${t('masteredN')}</th><th></th></tr></thead><tbody>
       ${k.rows.map(r => `<tr><td><button class="link" data-sid="${esc(r.id)}">${esc(r.name)}</button></td>${mods.map(m => { const v = r.modules[m.id] ?? 20; return `<td class="mcell" style="background:${colOf(v / 100)}">${v}</td>`; }).join('')}<td>${r.mastered}</td><td class="note">${idle(r) == null ? '—' : idle(r) >= 3 ? `${idle(r)} ${t('idle')}` : ''}</td></tr>`).join('')}
       </tbody></table>
@@ -724,7 +725,7 @@ VIEWS.klass = async view => {
     const due = new Date(Date.now() + 3 * DAY).toISOString().slice(0, 10);
     b.disabled = true;
     try { await api.assignCreate(me, { title: L(SKILL[sk].name), due, skills: [sk], student_id: r.id }); b.textContent = t('attnGiven'); }
-    catch (e) { b.disabled = false; b.insertAdjacentHTML('afterend', `<span class="err">${esc(e.message)}</span>`); }
+    catch (e) { b.disabled = false; b.insertAdjacentHTML('afterend', `<span class="err" role="alert">${esc(e.message)}</span>`); }
   });
   view.querySelectorAll('[data-msg]').forEach(b => b.onclick = async () => {
     const txt = attentionText(at.rows[+b.dataset.msg], lang);
@@ -780,12 +781,12 @@ VIEWS.queue = async view => {
   if (!q.rows.length) { view.innerHTML = `<section class="panel"><p>${t('queueEmpty')}</p></section>`; return; }
   view.innerHTML = `<p class="note">${t('inQueue')}: ${q.total}${q.total > q.rows.length ? ` · ${t('shownFirst')} ${q.rows.length}` : ''}</p>` + q.rows.map(o => { const tk = OPEN[o.task_id]; if (!tk) return ''; return `<section class="panel" data-id="${esc(o.id)}"><p class="kicker">${esc(o.name)} · ${new Date(o.created_at).toLocaleString(lang === 'ru' ? 'ru-RU' : 'kk-KZ')} ${o.confidence === 'low' ? '· low' : ''}${(o.copy ?? o.result?.copy ?? 0) >= COPY_FLAG ? ` <span class="tag r">${t('copyTag')} ${Math.round(100 * (o.copy ?? o.result.copy))}%</span>` : ''}</p>
     <h3>${esc(L(tk.prompt))}</h3>${o.revision_of ? `<p class="note"><span class="tag">${t('revisionTag')}</span> ${t('firstVersion')}: ${tk.rubric.reduce((a, c) => a + (o.prev_scores?.[c.id] ?? 0), 0)}/${maxOf(tk)}</p>${o.prev_text ? `<details class="rub"><summary>${t('firstVersion')}</summary><blockquote class="stim">${esc(o.prev_text)}</blockquote></details>` : ''}` : ''}<blockquote class="stim">${esc(o.text)}</blockquote>
-    <table class="tbl"><thead><tr><th></th><th>${t('aiScore')}</th><th>${t('teacherScore')}</th></tr></thead><tbody>${tk.rubric.map(c => `<tr><td>${esc(L(c.name))}<br><small class="note">${esc(L(c.desc))}</small></td><td>${o.scores?.[c.id] ?? 0}/${c.max}</td><td><select data-c="${c.id}">${Array.from({ length: c.max + 1 }, (_, v) => `<option ${v === (o.scores?.[c.id] ?? 0) ? 'selected' : ''}>${v}</option>`).join('')}</select></td></tr>`).join('')}</tbody></table>
+    <table class="tbl"><thead><tr><th></th><th>${t('aiScore')}</th><th>${t('teacherScore')}</th></tr></thead><tbody>${tk.rubric.map(c => `<tr><td>${esc(L(c.name))}<br><small class="note">${esc(L(c.desc))}</small></td><td>${o.scores?.[c.id] ?? 0}/${c.max}</td><td><select data-c="${c.id}" aria-label="${esc(t('teacherScore') + ': ' + L(c.name))}">${Array.from({ length: c.max + 1 }, (_, v) => `<option ${v === (o.scores?.[c.id] ?? 0) ? 'selected' : ''}>${v}</option>`).join('')}</select></td></tr>`).join('')}</tbody></table>
     <label>${t('note')}<input class="nt" maxlength="500"></label><div class="row"><button class="cf">${t('confirmBtn')}</button><button class="ghost fx">${t('saveFix')}</button></div></section>`; }).join('');
   view.querySelectorAll('section[data-id]').forEach(sec => {
     const id = sec.dataset.id;
     const get = () => Object.fromEntries([...sec.querySelectorAll('select[data-c]')].map(s => [s.dataset.c, +s.value]));
-    const go = async ok => { try { await api.review(id, ok, get(), sec.querySelector('.nt').value.trim()); sec.remove(); if (!view.querySelector('section')) VIEWS.queue(view); } catch (e) { sec.insertAdjacentHTML('beforeend', `<p class="err">${esc(e.message)}</p>`); } };
+    const go = async ok => { try { await api.review(id, ok, get(), sec.querySelector('.nt').value.trim()); sec.remove(); if (!view.querySelector('section')) VIEWS.queue(view); } catch (e) { sec.insertAdjacentHTML('beforeend', `<p class="err" role="alert">${esc(e.message)}</p>`); } };
     sec.querySelector('.cf').onclick = () => go(true);
     sec.querySelector('.fx').onclick = () => go(false);
   });
@@ -806,7 +807,7 @@ let childId = null;
 VIEWS.child = async view => {
   const kids = await api.children();
   const linkForm = `<section class="panel"><h2>${t('linkChild')}</h2><p class="note">${t('linkChildNote')}</p>
-    <div class="row"><input id="pc" maxlength="16" style="max-width:200px"><button id="pl">${t('join')}</button></div><p id="pm"></p></section>`;
+    <div class="row"><input id="pc" maxlength="16" style="max-width:200px" aria-label="${t('linkChild')}"><button id="pl">${t('join')}</button></div><p id="pm" aria-live="polite"></p></section>`;
   if (!kids.length) {
     view.innerHTML = linkForm;
   } else {
