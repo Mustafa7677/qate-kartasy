@@ -709,3 +709,71 @@ export function toCSV(rows) {
   const cell = v => { let x = v == null ? '' : String(v); if (typeof v === 'string' && /^[=+\-@\t\r]/.test(x)) x = "'" + x; return /[;"\n\r]/.test(x) ? '"' + x.replace(/"/g, '""') + '"' : x; };
   return '\uFEFF' + rows.map(r => r.map(cell).join(';')).join('\r\n') + '\r\n';
 }
+
+/* ---------------- Қатенің шынымен түзелгенін тексеру ---------------- */
+// Қате кеткен дағды бойынша: 3-күні қайталау (сол тапсырма), 7-күннен бастап басқа екі тапсырма.
+// Екеуі де дұрыс болса, қате «түзелді»; біреуі қате болса, «қайта қате» және жаңа тексеріс басталады.
+// Тексеріс аптасындағы басқа қателер сол тексеріске қосылады (бір дағдыда бір уақытта бір тексеріс).
+export const FIX = { practiceDay: 3, checkDay: 7, checkN: 2 };
+
+export function fixStage(c, now = Date.now()) {
+  if (now >= c.t0 + FIX.checkDay * DAY) return 'check';
+  if (now < c.t0 + FIX.practiceDay * DAY) return 'wait';
+  return c.practiced ? 'week' : 'practice';
+}
+
+// attempts: [{ task_id, skill?, correct, created_at }] уақыт бойынша кез келген ретпен
+export function fixChecks(attempts = [], content, { now = Date.now() } = {}) {
+  const skillOf = Object.fromEntries([...(content?.tasks || [])].map(t => [t.id, t.skill]));
+  const ev = attempts.filter(a => !isDiag(a.task_id))
+    .map((a, i) => ({ id: a.task_id, skill: a.skill || skillOf[a.task_id], ok: !!a.correct, t: +new Date(a.created_at), i }))
+    .filter(e => e.skill).sort((a, b) => a.t - b.t || a.i - b.i);
+  const open = {}, closed = [];
+  const start = e => ({ skill: e.skill, t0: e.t, task: e.id, err: [e.id], practiced: null, done: 0 });
+  for (const e of ev) {
+    const c = open[e.skill];
+    if (!c) { if (!e.ok) open[e.skill] = start(e); continue; }
+    if (e.t < c.t0 + FIX.checkDay * DAY) {
+      if (!e.ok && !c.err.includes(e.id)) c.err.push(e.id);
+      if (c.practiced == null && e.t >= c.t0 + FIX.practiceDay * DAY) c.practiced = e.t;
+      continue;
+    }
+    if (c.err.includes(e.id)) continue;                       // қате кеткен тапсырманы қайта шешу тексеріске саналмайды
+    if (!e.ok) { closed.push({ skill: e.skill, t0: c.t0, at: e.t, status: 'again' }); open[e.skill] = start(e); continue; }
+    if (++c.done >= FIX.checkN) { closed.push({ skill: e.skill, t0: c.t0, at: e.t, status: 'fixed' }); delete open[e.skill]; }
+  }
+  return {
+    open: Object.values(open).sort((a, b) => a.t0 - b.t0 || a.skill.localeCompare(b.skill))
+      .map(c => ({ skill: c.skill, t0: c.t0, task: c.task, err: c.err, practiced: c.practiced != null, done: c.done, stage: fixStage(c, now) })),
+    closed,
+  };
+}
+
+// Оқушының бүгінгі «қатені тексеру» тапсырмалары: 3-күні сол тапсырманы қайталау, 7-күні басқа екі тапсырма
+// (алдымен қатеден кейін көрмегендері).
+export function fixItems(fix, state, content, { max = 6 } = {}) {
+  const items = [];
+  for (const c of fix.open.filter(x => x.stage === 'check')) {
+    const need = FIX.checkN - c.done;
+    const pool = content.tasks.filter(t => t.skill === c.skill && !c.err.includes(t.id))
+      .sort((a, b) => (state.seen[a.id] || 0) - (state.seen[b.id] || 0) || a.id.localeCompare(b.id));
+    for (const t of pool.slice(0, need)) items.push({ kind: 'task', id: t.id, fix: 'check' });
+  }
+  for (const c of fix.open.filter(x => x.stage === 'practice')) items.push({ kind: 'task', id: c.task, fix: 'practice' });
+  return items.slice(0, max);
+}
+
+// Мұғалімге: сынып бойынша қанша қате шынымен түзелді және кім 7-күнгі тексерісте қайта қателесті.
+export function fixSummary(students, content, { now = Date.now(), lim = 7 } = {}) {
+  let fixed = 0, again = 0, open = 0, due = 0;
+  const rows = [];
+  for (const s of students) {
+    const f = fixChecks(s.attempts || [], content, { now });
+    open += f.open.length; due += f.open.filter(c => c.stage === 'check').length;
+    const last = {};
+    for (const c of f.closed) { if (c.status === 'fixed') fixed++; else again++; if (!last[c.skill] || c.at >= last[c.skill].at) last[c.skill] = c; }
+    for (const c of Object.values(last)) if (c.status === 'again') rows.push({ id: s.id, name: s.name, skill: c.skill, at: c.at });
+  }
+  rows.sort((a, b) => b.at - a.at || a.name.localeCompare(b.name) || a.skill.localeCompare(b.skill));
+  return { fixed, again, open, due, total: rows.length, rows: rows.slice(0, lim) };
+}

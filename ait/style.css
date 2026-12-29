@@ -76,3 +76,5 @@ main{padding-bottom:180px}
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
+.fixc{border-color:var(--c2)}
+.fixl{margin:6px 0 6px 18px}

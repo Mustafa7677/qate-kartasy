@@ -6,6 +6,7 @@ import {
   isDiag, diagItems, diagRounds, diagNext, diagGrowth, weekReport, reportText,
   assignProgress, assignCounts, assignSession, assignClass, wrongTasks, ASSIGN_N,
   MOCK, mockItems, mockResult, classGrowth, schoolView, attention, attentionText, copyScore, COPY_FLAG, toCSV,
+  FIX, fixChecks, fixItems, fixSummary,
 } from './lib/core.js';
 import { CONTENT } from './content/index.js';
 import { UI } from './i18n.js';
@@ -47,7 +48,7 @@ async function makeReal() {
     // Оқушы: бүкіл тарих емес, серверде есептелген күй (ait_me)
     async mine() {
       const m = must(await sb.rpc('ait_me'));
-      return { state: stateFromServer(m), opens: (m.opens || []).slice().reverse(), diag: m.diag || [], assign: m.assign || [], wrong: m.wrong || [], mocks: m.mocks || [] };
+      return { state: stateFromServer(m), opens: (m.opens || []).slice().reverse(), diag: m.diag || [], assign: m.assign || [], wrong: m.wrong || [], mocks: m.mocks || [], fix: m.fix || { open: [], closed: [] } };
     },
     async saveMock(me, r) { must(await sb.from('ait_mock').insert({ student_id: me.id, n: r.n, ok: r.ok, seconds: r.seconds, modules: r.modules })); },
     // Мұғалімнің тапсырмалары
@@ -92,6 +93,7 @@ async function makeReal() {
     },
     async klass(q, off, lim) { return must(await sb.rpc('ait_class', { q, off, lim })); },
     async attention() { return must(await sb.rpc('ait_attention', { lim: 7 })); },
+    async fixes() { return must(await sb.rpc('ait_fixes', { lim: 7 })); },
     async growth() { return must(await sb.rpc('ait_class_growth', { na: diagItems(CONTENT, 'A').length, nb: diagItems(CONTENT, 'B').length })) || {}; },
     async queue(lim) { return must(await sb.rpc('ait_queue', { lim })); },
     async reviewed() { return must(await sb.rpc('ait_reviewed', { lim: 500 })); },
@@ -193,7 +195,7 @@ function makeDemo() {
       const today = new Date().toISOString().slice(0, 10);
       const assign = loadA().filter(a => (!a.student_id || a.student_id === 'me') && (a.due >= new Date(Date.now() - 7 * DAY).toISOString().slice(0, 10) || a.due >= today))
         .map(a => ({ ...a, counts: assignCounts(d.attempts, a, CONTENT) }));
-      return { state: stateOf(d.attempts, d.opens), opens: d.opens.slice(), diag: d.attempts.filter(a => isDiag(a.task_id)), assign, wrong: wrongTasks(d.attempts), mocks: loadM() };
+      return { state: stateOf(d.attempts, d.opens), opens: d.opens.slice(), diag: d.attempts.filter(a => isDiag(a.task_id)), assign, wrong: wrongTasks(d.attempts), mocks: loadM(), fix: fixChecks(d.attempts, CONTENT) };
     },
     async saveMock(me, r) { localStorage.setItem(MKEY, JSON.stringify([...loadM(), { n: r.n, ok: r.ok, seconds: r.seconds, modules: r.modules, created_at: new Date().toISOString() }].slice(-20))); },
     async assignList() { return loadA().slice().sort((a, b) => b.due.localeCompare(a.due)); },
@@ -247,6 +249,7 @@ function makeDemo() {
       // Демода өзіңізді (демо оқушыны) тізімге қоспаймыз: сынып синтетикалық
       return attention(syn, loadA(), CONTENT);
     },
+    async fixes() { return fixSummary(syn, CONTENT); },
     async growth() {
       const mine = load();
       return classGrowth([{ attempts: mine.attempts, mocks: loadM() }, ...syn], CONTENT);
@@ -271,7 +274,7 @@ let api, me, state, hist;
 const readKey = () => 'ait.read.' + (me?.id || 'x');
 async function loadMine() {
   const m = await api.mine(me);
-  state = m.state; hist = { opens: m.opens, diag: m.diag || [], assign: m.assign || [], wrong: m.wrong || [], mocks: m.mocks || [] };
+  state = m.state; hist = { opens: m.opens, diag: m.diag || [], assign: m.assign || [], wrong: m.wrong || [], mocks: m.mocks || [], fix: m.fix || { open: [], closed: [] } };
   for (const id of JSON.parse(localStorage.getItem(readKey()) || '[]')) markRead(state, id);
   api.flush(me).catch(() => {});
 }
@@ -386,9 +389,14 @@ VIEWS.today = async view => {
     <div class="prog"><div style="width:${pr.pct}%"></div></div><p class="note">${pr.pct}%</p><button data-asg="${esc(a.id)}">${t('doIt')}</button></section>`; }).join('');
   const wrong = hist.wrong.filter(id => TASK[id]);
   const mist = wrong.length ? `<section class="panel"><p class="kicker">${t('mistakes')} · ${wrong.length}</p><p>${t('mistakesText')}</p><button class="ghost" id="mk">${t('start')}</button></section>` : '';
+  const fixDue = hist.fix.open.filter(c => c.stage === 'check' || c.stage === 'practice'), fixWait = hist.fix.open.length - fixDue.length;
+  const fixIt = fixItems(hist.fix, state, CONTENT);
+  const fixCard = fixDue.length && fixIt.length ? `<section class="panel fixc" data-role="fix"><p class="kicker">${t('fixTitle')} · ${fixDue.length}</p>
+    <ul class="fixl">${fixDue.map(c => `<li><b>${esc(L(SKILL[c.skill].name))}</b> · ${c.stage === 'check' ? t('fixCheckLine').replace('{n}', FIX.checkN - c.done) : t('fixPracticeLine')}</li>`).join('')}</ul>
+    <p class="note">${t('fixNote')}${fixWait ? ` ${t('fixWaiting').replace('{n}', fixWait)}` : ''}</p><button id="fx">${t('start')}</button></section>` : '';
   const mockCard = `<section class="panel"><p class="kicker">${t('mockTitle')}</p><p>${t('mockText')}</p><button class="ghost" id="mt">${t('start')}</button></section>`;
   const wk = weekReport(state, { now: Date.now(), content: CONTENT });
-  view.innerHTML = diagBanner() + cards + mist + `<div class="grid2">
+  view.innerHTML = diagBanner() + cards + fixCard + mist + `<div class="grid2">
     <section class="panel"><p class="kicker">${t('today20')}</p>
       <h2>${esc(L(SKILL[ses.target].name))}</h2>
       <p class="note">${esc(L(MODULES.find(m => m.id === ses.module).name))} · ${Math.round(ses.minutes)} ${t('minutes')}</p>
@@ -399,11 +407,22 @@ VIEWS.today = async view => {
       <div class="bars">${prof.map(m => bar(esc(L(MODULES.find(x => x.id === m.id).name)), m.score)).join('')}</div></section></div>` + mockCard;
   $('#go').onclick = () => runSession(ses.items);
   $('#mt').onclick = () => runMock();
+  $('#fx')?.addEventListener('click', () => runSession(fixIt));
   $('#dg')?.addEventListener('click', startDiag);
   view.querySelectorAll('[data-asg]').forEach(b => b.onclick = () => { const a = hist.assign.find(x => x.id === b.dataset.asg); const items = assignSession(state, CONTENT, a, a.counts); if (items.length) runSession(items); });
   $('#mk')?.addEventListener('click', () => runSession(wrong.slice(0, 8).map(id => ({ kind: 'task', id }))));
   $('#dl')?.addEventListener('click', () => { sessionStorage.setItem('ait.diagLater.' + me.id, '1'); VIEWS.today(view); });
 };
+
+// Тексеріс тапсырмасынан кейін hist.fix-ті жергілікті жаңарту (келесі жүктеуде сервер толық қайта есептейді)
+function fixLocal(it, task, correct, now = Date.now()) {
+  const c = hist.fix.open.find(x => x.skill === task.skill);
+  if (!c) return;
+  if (it.fix === 'practice') { c.practiced = true; c.stage = 'week'; return; }
+  if (c.err.includes(task.id)) return;
+  if (!correct) { Object.assign(c, { t0: now, task: task.id, err: [task.id], practiced: false, done: 0, stage: 'wait' }); hist.fix.closed.push({ skill: c.skill, at: now, status: 'again' }); return; }
+  if (++c.done >= FIX.checkN) { hist.fix.open = hist.fix.open.filter(x => x !== c); hist.fix.closed.push({ skill: c.skill, at: now, status: 'fixed' }); }
+}
 
 async function runSession(items, { diag = false } = {}) {
   const view = $('#view');
@@ -423,6 +442,7 @@ async function runSession(items, { diag = false } = {}) {
         if (state.week) { state.week.n++; if (correct) state.week.ok++; }
         for (const a of hist.assign) if (a.skills.includes(TASK[it.id].skill)) a.counts[TASK[it.id].skill] = (a.counts[TASK[it.id].skill] | 0) + 1;
         hist.wrong = hist.wrong.filter(x => x !== it.id); if (!correct) hist.wrong.unshift(it.id);
+        if (it.fix) fixLocal(it, TASK[it.id], correct);
       }
       api.saveAttempt(me, TASK[it.id], answer, correct).catch(e => console.warn('saved offline', e));
     }, () => { i++; step(); }, { diag: it.kind === 'diag' });
@@ -670,6 +690,13 @@ VIEWS.profile = async view => {
    ====================================================================== */
 const PAGE = 50;
 let kq = '', koff = 0;
+const fixPanel = f => {
+  const done = f.fixed + f.again, rate = done ? Math.round(100 * f.fixed / done) : null;
+  return `<section class="panel" data-role="fixes"><h2>${t('fixesTitle')}</h2><div class="stats">
+    <div><b>${rate == null ? '—' : rate + '%'}</b><span>${t('fixesRate')} (${f.fixed}/${done})</span></div><div><b>${f.again}</b><span>${t('fixesAgain')}</span></div><div><b>${f.open}</b><span>${t('fixesOpen')}${f.due ? ` · ${f.due} ${t('fixesDue')}` : ''}</span></div></div>
+    <p class="note">${t('fixesNote')}</p>
+    ${f.rows.length ? `<h3>${t('fixesList')}${f.total > f.rows.length ? ` · ${t('shownFirst')} ${f.rows.length} ${t('of')} ${f.total}` : ''}</h3>${f.rows.map((r, i) => `<div class="hrow attn"><button class="link" data-sid="${esc(r.id)}">${esc(r.name)}</button><span><span class="tag r">${esc(L(SKILL[r.skill].name))}</span> <span class="note">${fmtDate(r.at)}</span></span><span class="row" style="margin:0"><button class="ghost sm" data-fixgive="${i}">${t('attnGive')}</button></span></div>`).join('')}` : ''}</section>`;
+};
 const attentionPanel = at => `<section class="panel" data-role="attention"><h2>${t('attnTitle')}</h2>${at.rows.length ? `<p class="note">${t('attnNote')}${at.total > at.rows.length ? ` · ${t('shownFirst')} ${at.rows.length} ${t('of')} ${at.total}` : ''}</p>
   ${at.rows.map((r, i) => `<div class="hrow attn"><button class="link" data-sid="${esc(r.id)}">${esc(r.name)}</button><span>${r.reasons.map(x => `<span class="tag ${x.kind === 'idle' ? 'r' : x.kind === 'assign' ? 'y' : ''}">${x.kind === 'idle' ? (x.days == null ? t('attnNew') : `${x.days} ${t('attnDays')}`) : x.kind === 'assign' ? `${esc(x.title)} ${x.done}/${x.need}` : esc(L(SKILL[x.skill].name))}</span>`).join(' ')}</span><span class="row" style="margin:0">${r.reasons.some(x => x.kind === 'stuck') ? `<button class="ghost sm" data-give="${i}">${t('attnGive')}</button>` : ''}<button class="ghost sm" data-msg="${i}">${t('attnCopy')}</button></span></div>`).join('')}` : `<p class="note">${t('attnEmpty')}</p>`}</section>`;
 // Файлды жүктеу (Excel ашады)
@@ -703,13 +730,14 @@ const growthPanel = g => {
   return `<section class="panel" data-role="growth"><h2>${t('growth')}</h2>${g.diag || g.mock ? part(t('growthDiag'), g.diag) + part(t('growthMock'), g.mock) + `<p class="note">${t('growthNote')}</p>` : `<p class="note">${t('growthEmpty')}</p>`}</section>`;
 };
 VIEWS.klass = async view => {
-  const [k, g, at] = await Promise.all([api.klass(kq, koff, PAGE), growthCached(), koff || kq ? null : api.attention().catch(e => (console.warn('attention', e), null))]);
+  const [k, g, at, fx] = await Promise.all([api.klass(kq, koff, PAGE), growthCached(), koff || kq ? null : api.attention().catch(e => (console.warn('attention', e), null)),
+    koff || kq ? null : api.fixes().catch(e => (console.warn('fixes', e), null))]);
   const mods = MODULES.filter(m => !m.draft);
   const now = Date.now();
   const idle = r => r.last ? Math.floor((now - r.last) / DAY) : null;
   view.innerHTML = `<div class="row noprint">${!DEMO && me.join_code ? `<p class="note" style="margin:0">${t('yourCode')}: <b>${esc(me.join_code)}</b></p>` : ''}<button class="ghost sm" id="xcsv">${t('exportCsv')}</button></div>
     <section class="panel"><h2>${t('weakest')}</h2>${k.weak.length ? `<div class="bars">${k.weak.map(w => `<div class="b"><span>${esc(L(SKILL[w.id].name))}</span><div class="t"><div class="f" style="width:${Math.round(100 * w.low / w.of)}%;background:var(--c4)"></div></div><b>${w.low}/${w.of}</b></div>`).join('')}</div><p class="note">${t('lowOf')}</p>` : `<p class="note">${t('empty')}</p>`}</section>
-    ${at ? attentionPanel(at) : ''}
+    ${at ? attentionPanel(at) : ''}${fx ? fixPanel(fx) : ''}
     ${g ? growthPanel(g) : ''}
     <section class="panel scroll"><div class="row"><input id="ks" type="search" aria-label="${t('search')}" placeholder="${t('search')}" value="${esc(kq)}" style="max-width:320px"><span class="note">${t('shown')} ${k.total ? koff + 1 : 0}–${koff + k.rows.length} ${t('of')} ${k.total}</span></div>
       <table class="tbl mtx"><thead><tr><th>${t('student_')}</th>${mods.map(m => `<th>${esc(L(m.name))}</th>`).join('')}<th>${t('masteredN')}</th><th></th></tr></thead><tbody>
@@ -725,6 +753,12 @@ VIEWS.klass = async view => {
     const due = new Date(Date.now() + 3 * DAY).toISOString().slice(0, 10);
     b.disabled = true;
     try { await api.assignCreate(me, { title: L(SKILL[sk].name), due, skills: [sk], student_id: r.id }); b.textContent = t('attnGiven'); }
+    catch (e) { b.disabled = false; b.insertAdjacentHTML('afterend', `<span class="err" role="alert">${esc(e.message)}</span>`); }
+  });
+  view.querySelectorAll('[data-fixgive]').forEach(b => b.onclick = async () => {
+    const r = fx.rows[+b.dataset.fixgive], due = new Date(Date.now() + 3 * DAY).toISOString().slice(0, 10);
+    b.disabled = true;
+    try { await api.assignCreate(me, { title: L(SKILL[r.skill].name), due, skills: [r.skill], student_id: r.id }); b.textContent = t('attnGiven'); }
     catch (e) { b.disabled = false; b.insertAdjacentHTML('afterend', `<span class="err" role="alert">${esc(e.message)}</span>`); }
   });
   view.querySelectorAll('[data-msg]').forEach(b => b.onclick = async () => {
